@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=68", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "abc2027-uwb-falltrack"
+version = "1.0.0"
+description = "Continuous UWB fall detection and temporal localisation"
+requires-python = ">=3.10"
+dynamic = ["dependencies"]
+
+[tool.setuptools.dynamic]
+dependencies = {file = ["requirements.txt"]}
+
+[tool.setuptools]
+py-modules = ["main", "data_processing", "modeling", "evaluation", "stage4_tuning", "hyperparameter_tuning", "experiment_state"]

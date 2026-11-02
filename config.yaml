@@ -1,0 +1,29 @@
+# Existing model defaults are retained unless a setting is explicitly changed.
+data_root: .
+random_seed: 2027
+require_test_split: false
+force_recompute: false
+chunk_frames: 5000
+neural_max_epochs: 12
+neural_samples_per_epoch: 12000
+neural_calibration_samples: 10000
+neural_batch_size: 256
+
+# Original holdout and OOF Gradient Boosting decoder variants are both evaluated.
+compare_gradient_boosting_holdout: true
+
+# Stage 4: top-four model tuning with three source-aware, recording-grouped OOF folds.
+gridsearch_enabled: true
+gridsearch_max_bins_per_stream: 160
+gridsearch_neural_epochs: 12
+gridsearch_neural_optimizers: [AdamW, NAdam]
+gridsearch_neural_learning_rates: [0.0003, 0.001]
+gridsearch_neural_weight_decays: [0.0001]
+gridsearch_neural_depth_variants: [0, 1, 2]
+gridsearch_min_f1_gain: 0.02
+# Preserve originally trained BiLSTM unless explicitly testing replacement.
+gridsearch_replace_bilstm: false
+gridsearch_jobs: 1
+
+# Test split is never used for hyperparameter selection.
+test_inference_repeats: 3
