@@ -107,7 +107,7 @@ def save_predictions(experiment: ExperimentState, path: Path, predictions: list[
                 'stream_id': event['stream_id'],
                 't_start': f"{event['t_start']:.3f}",
                 't_end': f"{event['t_end']:.3f}",
-                'score': f"{event['score']:.8f}"
+                'score': f"{event['score']:.6f}"
             })
 
 
@@ -129,7 +129,7 @@ def export_event_predictions(experiment: ExperimentState, path, events, valid_du
             'stream_id': sid,
             't_start': f'{start:.3f}',
             't_end': f'{end:.3f}',
-            'score': f'{score:.8f}',
+            'score': f'{score:.6f}',
             't_alarm': f'{alarm:.3f}'
         })
     with path.open('w', newline='', encoding='utf-8') as handle:
@@ -185,14 +185,6 @@ def display_test_results(experiment: ExperimentState):
             'Predicted test events': len(result['events']),
         }
 
-        # Calculate actual test metrics only if test annotations were supplied.
-        if result['report'] is not None:
-            ranking = result['report']['ranking_score']
-            row.update({
-                'Test F1': ranking['f1_mean'],
-                'Test false alarms/h': ranking['false_alarms_per_hour'],
-                'Test median start error (s)': ranking['start_error_median_abs'],
-            })
         rows.append(row)
 
     experiment.TEST_TOP3_TABLE = pd.DataFrame(rows).set_index('Rank')
@@ -208,8 +200,7 @@ def display_test_results(experiment: ExperimentState):
     ):
         display(experiment.TEST_TOP3_TABLE)
 
-    if not any(result['report'] is not None for result in experiment.TEST_RESULTS.values()):
-        print('  Test ground truth unavailable: test F1 cannot be calculated.')
+    print('  Test predictions validated using the official submission validator (no test labels used).')
     print('  Models were ranked using validation F1, not test prediction counts.')
 
 
@@ -234,14 +225,8 @@ def run_test_inference(experiment: ExperimentState):
                 force=experiment.FORCE_RECOMPUTE
             )
         test_normalized = {sid: normalise_features(experiment, features) for sid, features in TEST_FEATURES.items()}
-        test_annotation_candidates = [
-            experiment.TEST_DIR / 'streams_events.csv',
-            experiment.TEST_DIR / 'test_events.csv',
-            experiment.WORK_ROOT / 'test_events.csv',
-            experiment.WORK_ROOT / 'streams_test_events.csv'
-        ]
-        test_ground_truth_file = next((p for p in test_annotation_candidates if p.is_file()), None)
-        test_ground_truth = experiment.load_ground_truth(test_ground_truth_file, ignore_flagged=True) if test_ground_truth_file is not None else None
+        # Test labels are withheld. Never search for them or calculate test F1.
+        # The official ABC utility validates prediction CSVs using stream durations.
         for name in experiment.SUBMISSION_MODELS:
             experiment.TEST_RESULTS[name] = evaluate_frozen(
                 experiment,
@@ -249,8 +234,8 @@ def run_test_inference(experiment: ExperimentState):
                 TEST_FEATURES,
                 test_normalized,
                 TEST_DURATIONS,
-                test_ground_truth,
-                experiment.REPORT_DIR / 'test'
+                reference_events=None,
+                output_dir=experiment.REPORT_DIR / 'test'
             )
             TEST_EXPORTS[name] = export_event_predictions(
                 experiment,
@@ -259,12 +244,28 @@ def run_test_inference(experiment: ExperimentState):
                 TEST_DURATIONS
             )
             print(name, '| Held-out events:', len(experiment.TEST_RESULTS[name]['events']))
-        if test_ground_truth is not None:
-            heldout_table = pd.DataFrame([
-                summary_row(experiment, name, experiment.TEST_RESULTS[name]['report'])
-                for name in experiment.SUBMISSION_MODELS
-            ]).set_index('Model')
-            save_table(experiment, heldout_table, 'test_validation_metrics.csv', index=True)
+        # Select the best model based solely on official validation ranking F1.
+        ranked_test_models = experiment.VALIDATION_TABLE.loc[list(TEST_EXPORTS)].sort_values(
+            ['Ranking F1', 'Median start error (s)', 'False alarms/h'],
+            ascending=[False, True, True],
+            na_position='last',
+        )
+        best_model = ranked_test_models.index[0]
+        final_path = experiment.WORK_ROOT / 'submission.csv'
+        export_event_predictions(
+            experiment,
+            final_path,
+            experiment.TEST_RESULTS[best_model]['events'],
+            TEST_DURATIONS,
+        )
+        # Re-read through the unchanged official ABC2027 validator.
+        checked = experiment.validate_predictions(final_path, TEST_DURATIONS)
+        expected_streams = {f'test_{index:02d}' for index in range(5)}
+        if set(TEST_DURATIONS) != expected_streams:
+            raise ValueError(
+                f'Submission requires all 5 test streams. Found: {sorted(TEST_DURATIONS)}'
+            )
+        print(f'  [SUBMISSION] {final_path} | model={best_model} | events={len(checked)} | official validator=PASS')
     submission_manifest = pd.DataFrame([{
         'Model': name,
         'Validation CSV': str(experiment.VALIDATION_EXPORTS[name]),
