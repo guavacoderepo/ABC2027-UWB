@@ -71,7 +71,6 @@ def configure(experiment: ExperimentState):
     experiment.PURGE_MARGIN_S = 5.0
     experiment.PREVIEW_STREAM = 'train_00'
     experiment.PREVIEW_EVENT_NUMBER = 0
-    RADAR_TO_DISPLAY = 0
     experiment.SECONDS_BEFORE = 6
     experiment.SECONDS_AFTER = 6
     experiment.STREAMS_DIR = experiment.WORK_ROOT / 'streams'
