@@ -18,8 +18,7 @@ import matplotlib
 # A non-interactive backend was selected so that figures were only written to disk.
 matplotlib.use("Agg")
 
-from falltrack.pipeline import run_all  # noqa: E402  (imported after the backend was set)
-
+from falltrack.pipeline import run_all
 
 def main() -> None:
     """The complete six-stage pipeline was executed in script mode."""
