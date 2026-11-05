@@ -1,54 +1,63 @@
-"""Dataset loading, feature extraction, and radar diagnostics.
-The original ABC2027 utilities are loaded during experiment setup."""
-from __future__ import annotations
-from experiment_state import ExperimentState
+"""Stage 1-3 data handling: recording discovery, feature extraction and radar diagnostics.
 
-from collections import defaultdict
-from functools import partial
-from pathlib import Path
-from scipy.ndimage import maximum_filter1d, uniform_filter1d
-from scipy.signal import lfilter, lfilter_zi
+The official ABC2027 utilities (``src/abc2027``) were imported during experiment
+set-up, and the 56 radar-motion features were computed from the background
+residual and frame-difference energies of the three UWB radars.
+"""
+from __future__ import annotations
+
 import csv
-import h5py
-import matplotlib
-matplotlib.use("Agg")
-import matplotlib.pyplot as plt
-import numpy as np
-import pandas as pd
 import random
 import sys
 import time
-import torch
+from collections import defaultdict
+from functools import partial
+from pathlib import Path
 
+import h5py
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import torch
+from scipy.ndimage import maximum_filter1d, uniform_filter1d
+from scipy.signal import lfilter, lfilter_zi
+
+from .experiment_state import ExperimentState
+from .reporting import get_logger, save_chart, save_table
+
+log = get_logger(__name__)
+
+
+# =========================================================================== #
+# Stage 1 - experiment set-up
+# =========================================================================== #
 def configure(experiment: ExperimentState):
     """Recording splits, original utility imports and experiment settings were checked.
-    Missing train/validation files raised errors; test files were checked when required."""
+
+    Missing train/validation files raised errors; test files were only required
+    when ``require_test_split`` was enabled in ``config.yaml``.
+    """
     experiment.WORK_ROOT = experiment.project_root
+    experiment.OUTPUT_ROOT = experiment.output_root or experiment.WORK_ROOT
+
+    # The official ABC2027 utility package was made importable from <root>/src.
     utility_dir = experiment.WORK_ROOT / 'src' / 'abc2027'
     if not utility_dir.is_dir():
         raise FileNotFoundError(f'Missing original utility package: {utility_dir}. Add your src/abc2027 directory.')
     SRC_ROOT = experiment.WORK_ROOT / 'src'
     if str(SRC_ROOT) not in sys.path:
         sys.path.insert(0, str(SRC_ROOT))
+    # Only the official helpers actually used by the pipeline were imported.
     from abc2027.background import ema_alpha, subtract_background
+    from abc2027.evaluate import evaluate, load_ground_truth, validate_predictions, _match_stream
     experiment.ema_alpha = ema_alpha
     experiment.subtract_background = subtract_background
-    from abc2027.baseline import fit_window_model
-    experiment.fit_window_model = fit_window_model
-    from abc2027.evaluate import (
-        evaluate,
-        load_ground_truth,
-        stream_durations,
-        validate_predictions,
-        temporal_iou,
-        _match_stream,
-    )
     experiment.evaluate = evaluate
     experiment.load_ground_truth = load_ground_truth
-    experiment.stream_durations = stream_durations
     experiment.validate_predictions = validate_predictions
-    experiment.temporal_iou = temporal_iou
     experiment._match_stream = _match_stream
+
+    # Fixed signal-processing constants (50 Hz radar, 0.2 s feature bins).
     experiment.RATE_HZ = 50
     experiment.FRAMES_PER_BIN = 10
     experiment.BIN_S = experiment.FRAMES_PER_BIN / experiment.RATE_HZ
@@ -58,32 +67,36 @@ def configure(experiment: ExperimentState):
     experiment.FEATURE_VERSION = 'abc2027-motion-frames'
     experiment.IGNORE_MARGIN_S = 2.0
     experiment.BOUNDARY_MARGIN_S = 0.1
-    experiment.RANDOM_SEED = 2027
-    experiment.CHUNK_FRAMES = 5000
-    experiment.FORCE_RECOMPUTE = False
     experiment.RUN_FULL_TRAINING = True
     experiment.REUSE_SAVED_NEURAL_CHECKPOINTS = False
-    REQUIRE_TEST_SPLIT = False
-    experiment.RANDOM_SEED = int(experiment.settings.get('random_seed', experiment.RANDOM_SEED))
-    experiment.CHUNK_FRAMES = int(experiment.settings.get('chunk_frames', experiment.CHUNK_FRAMES))
-    experiment.FORCE_RECOMPUTE = bool(experiment.settings.get('force_recompute', experiment.FORCE_RECOMPUTE))
+
+    # Run settings were read from config.yaml (defaults: seed 2027, 5,000-frame chunks).
+    experiment.RANDOM_SEED = int(experiment.settings.get('random_seed', 2027))
+    experiment.CHUNK_FRAMES = int(experiment.settings.get('chunk_frames', 5000))
+    experiment.FORCE_RECOMPUTE = bool(experiment.settings.get('force_recompute', False))
     REQUIRE_TEST_SPLIT = bool(experiment.settings.get('require_test_split', False))
     experiment.PURGE_MARGIN_S = 5.0
     experiment.PREVIEW_STREAM = 'train_00'
     experiment.PREVIEW_EVENT_NUMBER = 0
     experiment.SECONDS_BEFORE = 6
     experiment.SECONDS_AFTER = 6
+
+    # Inputs were read from the project root; generated results were written
+    # to the selected results sub-folder (results/py or results/ipynb). The
+    # feature cache was shared so that both entry points reused it.
     experiment.STREAMS_DIR = experiment.WORK_ROOT / 'streams'
     experiment.EVENTS_CSV = experiment.WORK_ROOT / 'streams_events.csv'
     experiment.COMPOSITION_CSV = experiment.WORK_ROOT / 'streams_composition.csv'
     experiment.CACHE_DIR = experiment.WORK_ROOT / 'cache' / 'features'
-    experiment.MODEL_DIR = experiment.WORK_ROOT / 'models'
-    experiment.REPORT_DIR = experiment.WORK_ROOT / 'reports' / 'full_pipeline'
+    experiment.MODEL_DIR = experiment.OUTPUT_ROOT / 'models'
+    experiment.REPORT_DIR = experiment.OUTPUT_ROOT / 'reports' / 'full_pipeline'
     for folder in (experiment.CACHE_DIR, experiment.MODEL_DIR, experiment.REPORT_DIR):
         folder.mkdir(parents=True, exist_ok=True)
     for file in (experiment.EVENTS_CSV, experiment.COMPOSITION_CSV):
         if not file.is_file():
             raise FileNotFoundError(f'Required metadata is missing: {file}')
+
+    # The HDF5 recordings of each split were discovered.
     experiment.TRAIN_DIR = experiment.STREAMS_DIR / 'train'
     VAL_DIR = experiment.STREAMS_DIR / 'val'
     TEST_DIR_CANDIDATES = (experiment.STREAMS_DIR / 'test', experiment.WORK_ROOT / 'test')
@@ -103,62 +116,39 @@ def configure(experiment: ExperimentState):
         raise FileNotFoundError(f"Missing HDF5 recordings for: {', '.join(missing_splits)}. Expected folders under {experiment.STREAMS_DIR}")
     if REQUIRE_TEST_SPLIT and (not experiment.test_paths):
         raise FileNotFoundError('Test recordings were required but no test/stream_*.h5 files were found')
-    print(
-        'Recordings | train:',
+    log.info(
+        'Recordings | train: %d | val: %d | test: %s',
         len(experiment.train_paths),
-        '| val:',
         len(experiment.val_paths),
-        '| test:',
-        len(experiment.test_paths) if experiment.test_paths else 'not available'
+        len(experiment.test_paths) if experiment.test_paths else 'not available',
     )
     if not experiment.test_paths:
-        print('Test inference and test visualisations are skipped until test recordings are supplied.')
+        log.warning('Test inference and test visualisations are skipped until test recordings are supplied.')
+
+    # All random number generators were seeded for reproducibility.
     random.seed(experiment.RANDOM_SEED)
     np.random.seed(experiment.RANDOM_SEED)
     torch.manual_seed(experiment.RANDOM_SEED)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(experiment.RANDOM_SEED)
     experiment.DEVICE = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
-    print(f"Compute device: {experiment.DEVICE}")
+    log.info('Compute device: %s | random seed: %d', experiment.DEVICE, experiment.RANDOM_SEED)
+    log.info('Inputs : %s', experiment.WORK_ROOT)
+    log.info('Outputs: %s', experiment.OUTPUT_ROOT)
 
 
-def save_chart(experiment: ExperimentState, figure, filename: str) -> Path:
-    """Save a generated chart without changing its displayed appearance."""
-    chart_dir = experiment.REPORT_DIR / "figures"
-    chart_dir.mkdir(parents=True, exist_ok=True)
-    output_path = chart_dir / filename
-    figure.savefig(output_path, dpi=180, bbox_inches="tight")
-    # print(f"  [CHART] {output_path.name} | folder: {output_path.parent.name}")
-    return output_path
-
-
-def save_table(experiment: ExperimentState, table: pd.DataFrame, filename: str, *, index: bool = False) -> Path:
-    """Save a results table and report only its filename and parent folder."""
-    output_path = experiment.REPORT_DIR / filename
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    table.to_csv(output_path, index=index)
-    # print(f"  [TABLE] {output_path.name} | folder: {output_path.parent.name}")
-    return output_path
-
-
+# =========================================================================== #
+# Shared helpers
+# =========================================================================== #
 def stream_id_from_path(experiment: ExperimentState, path: Path) -> str:
-    """Extract the stream ID from an HDF5 recording path."""
+    """The stream ID (for example ``train_03``) was derived from an HDF5 path."""
     if not path.stem.startswith('stream_'):
         raise ValueError(f'Invalid recording filename: {path.name}')
     return f"{path.parent.name}_{int(path.stem.split('_')[-1]):02d}"
 
 
-def get_stream_files(experiment: ExperimentState, split: str) -> list[Path]:
-    """Find all radar recordings in the selected dataset split."""
-    folder = experiment.STREAMS_DIR / split
-    files = sorted(folder.glob('stream_*.h5'))
-    if not files:
-        raise FileNotFoundError(f'No {split} recordings found in {folder}')
-    return files
-
-
 def load_training_composition(experiment: ExperimentState, path: Path):
-    """Load source-recording information for synthetic training streams."""
+    """Source-recording intervals of the synthetic training streams were loaded."""
     if not path.is_file():
         raise FileNotFoundError(f'Composition file not found: {path}')
     required = {'stream_id', 'path', 't_start', 't_end', 'source_t0', 'source_t1'}
@@ -185,6 +175,15 @@ def load_training_composition(experiment: ExperimentState, path: Path):
     return dict(composition_by_sid)
 
 
+def collect_held_sources(composition_by_sid, held_stream_ids):
+    """The source-recording intervals of the held-out streams were grouped by source path."""
+    held_sources = defaultdict(list)
+    for sid in held_stream_ids:
+        for segment in composition_by_sid[sid]:
+            held_sources[segment['path']].append((segment['source_t0'], segment['source_t1']))
+    return held_sources
+
+
 def purge_shared_intervals(
     experiment: ExperimentState,
     stream_id,
@@ -193,7 +192,11 @@ def purge_shared_intervals(
     held_sources,
     margin_s=5.0
 ):
-    """Exclude fitting bins sharing original source-time data with held-out streams."""
+    """Fitting bins that shared original source material with held-out streams were masked.
+
+    Each overlapping source interval was mapped back onto stream time and
+    widened by ``margin_s`` seconds on both sides before being excluded.
+    """
     if margin_s < 0:
         raise ValueError('Purge margin cannot be negative')
     if stream_id not in composition_by_sid:
@@ -210,6 +213,7 @@ def purge_shared_intervals(
             if overlap_end <= overlap_start:
                 continue
             overlap_count += 1
+            # Source time was mapped linearly onto stream time.
             scale = (segment['t_end'] - segment['t_start']) / (source_end - source_start)
             start_time = segment['t_start'] + scale * (overlap_start - source_start)
             end_time = segment['t_start'] + scale * (overlap_end - source_start)
@@ -219,6 +223,9 @@ def purge_shared_intervals(
     return (keep_mask, overlap_count)
 
 
+# =========================================================================== #
+# Stage 2 - dataset inspection
+# =========================================================================== #
 def summarise_dataset(experiment: ExperimentState):
     """Dataset composition and fall annotations were summarised for the training and validation streams."""
     metadata = pd.read_csv(experiment.EVENTS_CSV)
@@ -240,14 +247,15 @@ def summarise_dataset(experiment: ExperimentState):
         Duration_min=('Duration (min)', 'sum')
     )
     recordings_summary.loc['Total'] = recordings_summary.sum()
-    print(recordings_summary.round(2).to_string())
-    save_table(experiment, recordings_summary, "dataset_recording_summary.csv", index=True)
-    print(
-        'Ground-truth events:',
+    save_table(experiment, recordings_summary, "dataset_recording_summary.csv", index=True,
+               title='Recording summary', log_contents=True, float_digits=2)
+    log.info(
+        'Ground-truth events: %d | Scored: %d',
         len(experiment.truth),
-        '| Scored:',
         sum((not e['ignore'] for e in experiment.truth))
     )
+
+    # Event counts were tabulated per split, separating scored and ignored falls.
     labels_table = metadata.copy()
     labels_table['split'] = labels_table['stream_id'].str.split('_').str[0]
     labels_table['duration_s'] = labels_table['t_end'] - labels_table['t_start']
@@ -258,9 +266,12 @@ def summarise_dataset(experiment: ExperimentState):
         .unstack(fill_value=0)
         .rename(columns={False: 'Evaluable', True: 'Ignored'})
     )
-    save_table(experiment, event_counts, "dataset_event_counts.csv", index=True)
+    save_table(experiment, event_counts, "dataset_event_counts.csv", index=True,
+               title='Fall events per split', log_contents=True)
     fall_counts = labels_table.groupby(['split', 'fall_type']).size().unstack(fill_value=0)
-    save_table(experiment, fall_counts, "dataset_fall_types.csv", index=True)
+    save_table(experiment, fall_counts, "dataset_fall_types.csv", index=True,
+               title='Fall types per split', log_contents=True)
+
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
     event_counts.plot(kind='bar', stacked=True, ax=axes[0], rot=0)
     axes[0].set(
@@ -272,12 +283,99 @@ def summarise_dataset(experiment: ExperimentState):
     axes[1].set(title='Fall Type Distribution', xlabel='Dataset Split', ylabel='Number of Events')
     plt.tight_layout()
     save_chart(experiment, fig, "dataset_fall_distributions.png")
-    plt.close(fig)
+
     duration_stats = labels_table.groupby('split')['duration_s'].describe().round(2)
-    print('Fall Duration Statistics (seconds):')
-    save_table(experiment, duration_stats, "dataset_duration_statistics.csv", index=True)
+    save_table(experiment, duration_stats, "dataset_duration_statistics.csv", index=True,
+               title='Fall duration statistics (seconds)', log_contents=True)
 
 
+def inspect_training_preview(experiment: ExperimentState):
+    """An annotated training fall and source-segment joins were examined in the radar preview."""
+    assert experiment.PREVIEW_STREAM.startswith('train_'), 'Select a training stream.'
+    preview_events = [r for r in experiment.truth if r['stream_id'] == experiment.PREVIEW_STREAM and (not r['ignore'])]
+    assert preview_events, f'No evaluable falls found in {experiment.PREVIEW_STREAM}'
+    assert 0 <= experiment.PREVIEW_EVENT_NUMBER < len(preview_events), 'Invalid event index.'
+    selected_event = preview_events[experiment.PREVIEW_EVENT_NUMBER]
+    preview_path = experiment.TRAIN_DIR / f"stream_{experiment.PREVIEW_STREAM.split('_')[-1]}.h5"
+    assert preview_path.is_file(), f'Recording not found: {preview_path}'
+
+    # A window of +/- SECONDS_BEFORE/AFTER around the selected fall was read.
+    with h5py.File(preview_path, 'r') as f:
+        shape = f['cir'].shape
+        n = shape[1]
+        experiment.ev_start = selected_event['t_start']
+        experiment.ev_end = selected_event['t_end']
+        stream_t0 = float(f['t'][0])
+        i0 = max(0, int(np.floor((experiment.ev_start - experiment.SECONDS_BEFORE - stream_t0) * experiment.RATE_HZ)))
+        i1 = min(n, int(np.ceil((experiment.ev_end + experiment.SECONDS_AFTER - stream_t0) * experiment.RATE_HZ)) + 1)
+        radar_serials = f['radar_serials'][:]
+        raw = f['cir'][:, i0:i1, :].astype(np.float32)
+        experiment.times = f['t'][i0:i1].astype(float)
+    log.info('Original HDF5 shape: %s | extracted shape: %s', shape, raw.shape)
+    log.info('Time interval: %.2f-%.2f s | radars: %s', experiment.times[0], experiment.times[-1], radar_serials)
+    log.info('Selected event: %s | fall interval: %.2f-%.2f s',
+             selected_event['stream_id'], experiment.ev_start, experiment.ev_end)
+    assert raw.shape[1] > 2 and np.isfinite(raw).all()
+
+    # Background-residual and frame-difference energies were computed for the preview.
+    preview_signal = raw.astype(np.float64)
+    residual_preview = experiment.subtract_background(
+        preview_signal,
+        tau_s=experiment.TAU_S,
+        rate_hz=experiment.RATE_HZ
+    )
+    experiment.residual_energy = np.sum(residual_preview.astype(np.float64) ** 2, axis=2).astype(np.float32)
+    preview_difference = np.diff(preview_signal, axis=1, prepend=preview_signal[:, :1, :])
+    experiment.difference_energy = np.sum(preview_difference ** 2, axis=2).astype(np.float32)
+    assert experiment.residual_energy.shape == experiment.difference_energy.shape == raw.shape[:2]
+    log.info('Preview energies: %s %s', experiment.residual_energy.shape, experiment.difference_energy.shape)
+
+    # Source segments overlapping the preview window were listed.
+    join_table = pd.read_csv(experiment.COMPOSITION_CSV)
+    join_table = join_table[join_table['stream_id'] == experiment.PREVIEW_STREAM].copy()
+    near = join_table[(join_table['t_start'] <= float(experiment.times[-1]) + 1) & (join_table['t_end'] >= float(experiment.times[0]) - 1)]
+    save_table(experiment, near[['segment_id', 'kind', 'label', 't_start', 't_end']].round(3),
+               "preview_source_segments.csv", title='Source segments intersecting the preview window',
+               log_contents=True)
+    experiment.start_joins = sorted(near.loc[near['t_start'].between(experiment.times[0], experiment.times[-1]), 't_start'].unique())
+
+    fig, ax = plt.subplots(figsize=(14, 5), constrained_layout=True)
+    for k in range(3):
+        ax.plot(
+            experiment.times,
+            np.log10(np.maximum(experiment.residual_energy[k], 1e-12)),
+            lw=1,
+            label=f'Radar {k + 1}: log10 residual energy'
+        )
+    for j, join_time in enumerate(experiment.start_joins):
+        ax.axvline(
+            float(join_time),
+            color='tab:red',
+            ls='--',
+            lw=1.4,
+            label='Source-segment start' if j == 0 else '_nolegend_'
+        )
+    ax.axvspan(
+        experiment.ev_start,
+        experiment.ev_end,
+        color='limegreen',
+        alpha=0.17,
+        label='Annotated fall'
+    )
+    ax.set(
+        xlim=(float(experiment.times[0]), float(experiment.times[-1])),
+        xlabel='Stream time (s)',
+        ylabel='log10 residual energy',
+        title='Background Residual Energy vs Synthetic Segment Joins (TRAIN Diagnostic)'
+    )
+    ax.legend(ncol=2, fontsize=9)
+    save_chart(experiment, fig, 'background_residual_join_diagnostic.png',
+               directory=experiment.OUTPUT_ROOT / 'reports' / 'visual_lab', dpi=160, bbox_inches=None)
+
+
+# =========================================================================== #
+# Stage 3 - feature extraction
+# =========================================================================== #
 def extract_recording_features(experiment: ExperimentState):
     """The original 56 radar-motion features were extracted or restored from validated caches."""
     experiment.X_all = {}
@@ -296,11 +394,21 @@ def extract_recording_features(experiment: ExperimentState):
     experiment.TRAIN_IDS = [stream_id_from_path(experiment, p) for p in experiment.train_paths]
     experiment.VAL_IDS = [stream_id_from_path(experiment, p) for p in experiment.val_paths]
     experiment.VAL_DURATIONS = {sid: experiment.durations[sid] for sid in experiment.VAL_IDS}
-    print('Feature streams:', len(experiment.X_all), '| Bin duration:', experiment.BIN_S, 's')
+    log.info('Feature streams: %d | Bin duration: %s s', len(experiment.X_all), experiment.BIN_S)
 
 
 def preprocess_stream(experiment: ExperimentState, path: Path, chunk_frames: int=5000):
-    """Extract motion energy from a continuous three-radar UWB recording."""
+    """Motion energies were extracted from a continuous three-radar UWB recording.
+
+    A causal EMA background (time constant ``TAU_S``) was removed chunk by chunk
+    with the filter state carried across chunks, giving the residual energy;
+    the frame-to-frame difference energy was computed alongside it.
+
+    This was the same filter as the official ``abc2027.background.subtract_background``
+    (verified to agree to float32 precision) but streamed in chunks, so that a
+    30-minute recording never had to be held in memory at once. The official
+    function was used for the short preview window in Stage 2.
+    """
     if chunk_frames <= 0:
         raise ValueError('chunk_frames must be greater than zero')
     alpha = experiment.ema_alpha(experiment.TAU_S, experiment.RATE_HZ)
@@ -320,6 +428,7 @@ def preprocess_stream(experiment: ExperimentState, path: Path, chunk_frames: int
             end = min(start + chunk_frames, n_frames)
             raw = cir[:, start:end, :].astype(np.float64)
             if filter_state is None:
+                # The filter was initialised as if the first frame had been held forever.
                 zi = lfilter_zi(b, a)
                 filter_state = zi.reshape(1, 1, 1) * raw[:, :1, :]
             background, filter_state = lfilter(b, a, raw, axis=1, zi=filter_state)
@@ -336,7 +445,7 @@ def preprocess_stream(experiment: ExperimentState, path: Path, chunk_frames: int
 
 
 def bin_motion_energy(experiment: ExperimentState, energy: np.ndarray, frames_per_bin: int=10):
-    """Calculate mean and peak energy for each time bin."""
+    """Mean and peak energy were calculated for each time bin."""
     cuts = np.arange(0, energy.shape[1], frames_per_bin)
 
     totals = np.add.reduceat(
@@ -354,7 +463,7 @@ def bin_motion_energy(experiment: ExperimentState, energy: np.ndarray, frames_pe
 
 
 def normalize_motion(experiment: ExperimentState, energy: np.ndarray):
-    """Scale each radar-energy channel relative to its stream median."""
+    """Each radar-energy channel was scaled relative to its stream median (log1p)."""
     median = np.median(energy, axis=1, keepdims=True)
     scale = np.maximum(median, 1e-12)
 
@@ -371,7 +480,14 @@ def make_features(
     diff_energy: np.ndarray,
     bin_s: float=0.2
 ) -> np.ndarray:
-    """Extract 56 motion features at the selected bin duration."""
+    """56 motion features were extracted at the selected bin duration.
+
+    Feature layout (columns):
+        0-11  normalised mean/peak residual and difference energy (12 channels)
+        12-29 smoothing of the 6 mean-energy channels at 0.6 s, 1.8 s and 4.2 s
+        30-35 local variability (1.8 s)      36-41 local maxima (1.8 s)
+        42-47 clipped temporal derivatives   48-55 cross-radar agreement statistics
+    """
     if residual_energy.shape != diff_energy.shape:
         raise ValueError('Residual and difference energies must have matching shapes')
     if residual_energy.ndim != 2 or residual_energy.shape[0] != 3:
@@ -383,6 +499,7 @@ def make_features(
         raise ValueError('Invalid feature-bin duration')
 
     def window(seconds):
+        # Window lengths were rounded to an odd number of bins.
         size = max(1, round(seconds / bin_s))
         return size if size % 2 else size + 1
     short, medium, long = (window(0.6), window(1.8), window(4.2))
@@ -411,6 +528,7 @@ def make_features(
     else:
         derivative = np.zeros_like(motion)
     features.append(np.clip(derivative, -30, 30).T)
+    # Cross-radar agreement: largest, second largest, their gap and the spread.
     for start in (0, 3):
         radar = channels[start:start + 3]
         ordered = np.sort(radar, axis=0)
@@ -425,7 +543,11 @@ def make_features(
 
 
 def create_fall_labels(experiment: ExperimentState, stream_id: str, n_bins: int, truth: list[dict], bin_s: float=0.2):
-    """Create fall labels and valid training masks at 5 Hz."""
+    """Bin-level fall labels and a valid-training mask were created at 5 Hz.
+
+    Ignored events (plus ``IGNORE_MARGIN_S``) and bins within
+    ``BOUNDARY_MARGIN_S`` of a scored fall boundary were excluded from training.
+    """
     bin_times = (np.arange(n_bins) + 0.5) * bin_s
     labels = np.zeros(n_bins, dtype=np.uint8)
     ignored_core = np.zeros(n_bins, dtype=bool)
@@ -464,7 +586,11 @@ def extract_features(
     chunk_frames: int=5000,
     force: bool=False
 ) -> tuple[np.ndarray, float]:
-    """Extract or load cached radar features at the requested resolution."""
+    """Radar features were extracted, or loaded from a validated cache, at the requested resolution.
+
+    A cache entry was only reused when its feature version, bin size and the
+    size/modification time of the source HDF5 file all matched.
+    """
     if cache_dir is None:
         cache_dir = experiment.CACHE_DIR
     if bin_s <= 0:
@@ -493,10 +619,10 @@ def extract_features(
                     features = data['features'].astype(np.float32)
                     if features.ndim != 2 or features.shape[1] != 56:
                         raise ValueError('Invalid cached feature shape')
-                    print(f'Loaded cached features: {stream_id} ({resolution})')
+                    log.info('Loaded cached features: %s (%s)', stream_id, resolution)
                     return (features, float(data['duration_s'].item()))
         except (OSError, KeyError, ValueError, EOFError):
-            print(f'Invalid cache for {stream_id}. Recalculating.')
+            log.warning('Invalid cache for %s. Recalculating.', stream_id)
     started = time.perf_counter()
     residual_energy, diff_energy, n_frames = preprocess_stream(
         experiment,
@@ -522,96 +648,17 @@ def extract_features(
         source_mtime_ns=np.int64(source.st_mtime_ns),
         feature_version=np.array(experiment.FEATURE_VERSION)
     )
-    print(f'Extracted {stream_id} ({resolution}): {n_frames:,} frames, {features.shape[0]:,} time bins, {features.shape[1]} features ({time.perf_counter() - started:.1f}s)')
+    log.info('Extracted %s (%s): %s frames, %s time bins, %d features (%.1fs)',
+             stream_id, resolution, f'{n_frames:,}', f'{features.shape[0]:,}', features.shape[1],
+             time.perf_counter() - started)
     return (features, duration_s)
-
-
-def inspect_training_preview(experiment: ExperimentState):
-    """An annotated training fall and source-segment joins were examined in the radar preview."""
-    assert experiment.PREVIEW_STREAM.startswith('train_'), 'Select a training stream.'
-    preview_events = [r for r in experiment.truth if r['stream_id'] == experiment.PREVIEW_STREAM and (not r['ignore'])]
-    assert preview_events, f'No evaluable falls found in {experiment.PREVIEW_STREAM}'
-    assert 0 <= experiment.PREVIEW_EVENT_NUMBER < len(preview_events), 'Invalid event index.'
-    selected_event = preview_events[experiment.PREVIEW_EVENT_NUMBER]
-    preview_path = experiment.TRAIN_DIR / f"stream_{experiment.PREVIEW_STREAM.split('_')[-1]}.h5"
-    assert preview_path.is_file(), f'Recording not found: {preview_path}'
-    with h5py.File(preview_path, 'r') as f:
-        shape = f['cir'].shape
-        n = shape[1]
-        experiment.ev_start = selected_event['t_start']
-        experiment.ev_end = selected_event['t_end']
-        stream_t0 = float(f['t'][0])
-        i0 = max(0, int(np.floor((experiment.ev_start - experiment.SECONDS_BEFORE - stream_t0) * experiment.RATE_HZ)))
-        i1 = min(n, int(np.ceil((experiment.ev_end + experiment.SECONDS_AFTER - stream_t0) * experiment.RATE_HZ)) + 1)
-        radar_serials = f['radar_serials'][:]
-        raw = f['cir'][:, i0:i1, :].astype(np.float32)
-        experiment.times = f['t'][i0:i1].astype(float)
-    print('Original HDF5 shape:', shape)
-    print('Extracted shape:', raw.shape)
-    print(f'Time interval: {experiment.times[0]:.2f}-{experiment.times[-1]:.2f} s')
-    print('Radars:', radar_serials)
-    print('Selected event:', selected_event['stream_id'])
-    print(f'Fall interval: {experiment.ev_start:.2f}-{experiment.ev_end:.2f} s')
-    assert raw.shape[1] > 2 and np.isfinite(raw).all()
-    preview_signal = raw.astype(np.float64)
-    residual_preview = experiment.subtract_background(
-        preview_signal,
-        tau_s=experiment.TAU_S,
-        rate_hz=experiment.RATE_HZ
-    )
-    experiment.residual_energy = np.sum(residual_preview.astype(np.float64) ** 2, axis=2).astype(np.float32)
-    preview_difference = np.diff(preview_signal, axis=1, prepend=preview_signal[:, :1, :])
-    experiment.difference_energy = np.sum(preview_difference ** 2, axis=2).astype(np.float32)
-    assert experiment.residual_energy.shape == experiment.difference_energy.shape == raw.shape[:2]
-    print('Preview energies:', experiment.residual_energy.shape, experiment.difference_energy.shape)
-    join_table = pd.read_csv(experiment.COMPOSITION_CSV)
-    join_table = join_table[join_table['stream_id'] == experiment.PREVIEW_STREAM].copy()
-    near = join_table[(join_table['t_start'] <= float(experiment.times[-1]) + 1) & (join_table['t_end'] >= float(experiment.times[0]) - 1)]
-    print('Source segments intersecting this preview window:')
-    save_table(experiment, near[['segment_id', 'kind', 'label', 't_start', 't_end']].round(3), "preview_source_segments.csv")
-    experiment.start_joins = sorted(near.loc[near['t_start'].between(experiment.times[0], experiment.times[-1]), 't_start'].unique())
-    fig, ax = plt.subplots(figsize=(14, 5), constrained_layout=True)
-    for k in range(3):
-        ax.plot(
-            experiment.times,
-            np.log10(np.maximum(experiment.residual_energy[k], 1e-12)),
-            lw=1,
-            label=f'Radar {k + 1}: log10 residual energy'
-        )
-    for j, join_time in enumerate(experiment.start_joins):
-        ax.axvline(
-            float(join_time),
-            color='tab:red',
-            ls='--',
-            lw=1.4,
-            label='Source-segment start' if j == 0 else '_nolegend_'
-        )
-    ax.axvspan(
-        experiment.ev_start,
-        experiment.ev_end,
-        color='limegreen',
-        alpha=0.17,
-        label='Annotated fall'
-    )
-    ax.set(
-        xlim=(float(experiment.times[0]), float(experiment.times[-1])),
-        xlabel='Stream time (s)',
-        ylabel='log10 residual energy',
-        title='Background Residual Energy vs Synthetic Segment Joins (TRAIN Diagnostic)'
-    )
-    ax.legend(ncol=2, fontsize=9)
-    REVIEW_OUTPUTS = experiment.WORK_ROOT / 'reports' / 'visual_lab'
-    REVIEW_OUTPUTS.mkdir(parents=True, exist_ok=True)
-    output_path = REVIEW_OUTPUTS / 'background_residual_join_diagnostic.png'
-    fig.savefig(output_path, dpi=160)
-    print(f"  [CHART] {output_path.name} | folder: {output_path.parent.name}")
-    plt.close(fig)
 
 
 def visualise_radar_features(experiment: ExperimentState):
     """The original CIR, motion-energy and feature-level visualisations were retained."""
     preview_falls = [e for e in experiment.truth if e['stream_id'] == experiment.PREVIEW_STREAM and (not e['ignore'])]
     if preview_falls:
+        # Raw CIR magnitudes were shown +/- 5 s around the first preview fall.
         event = preview_falls[0]
         stream_path = next((p for p in experiment.train_paths if stream_id_from_path(experiment, p) == experiment.PREVIEW_STREAM))
         first = max(0, int((event['t_start'] - 5) * experiment.RATE_HZ))
@@ -630,7 +677,8 @@ def visualise_radar_features(experiment: ExperimentState):
             axis.set(ylabel='Range bin', title=f'Radar {radar_id + 1}')
         axes[-1].set_xlabel('Time (s)')
         save_chart(experiment, fig, "radar_raw_cir_preview.png")
-        plt.close(fig)
+
+    # The 56 features of the preview window were computed and standardised for display.
     X_preview = make_features(
         experiment,
         experiment.residual_energy.astype(np.float32),
@@ -702,12 +750,11 @@ def visualise_radar_features(experiment: ExperimentState):
     axes[0].legend(ncol=5, fontsize=9)
     axes[-1].set_xlim(experiment.times[0], experiment.times[-1])
     save_chart(experiment, fig, "radar_feature_heatmap.png")
-    plt.close(fig)
+
     feature_summary = pd.DataFrame([
         {'Feature columns': f'{start}–{end - 1}', 'Feature group': name, 'Number of features': end - start} for start,
         end,
         name in feature_groups
     ])
-    save_table(experiment, feature_summary, "feature_summary.csv", index=True)
-
-
+    save_table(experiment, feature_summary, "feature_summary.csv", index=True,
+               title='Feature groups', log_contents=True)

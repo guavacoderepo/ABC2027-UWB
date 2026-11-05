@@ -16,3 +16,8 @@ segments/
 *.joblib
 *.pt
 
+# Generated results (folders kept with .gitkeep)
+results/py/*
+results/ipynb/*
+!results/py/.gitkeep
+!results/ipynb/.gitkeep

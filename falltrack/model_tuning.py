@@ -1,32 +1,51 @@
-"""Stage 4: rank pre-trained model families using TRAIN calibration recordings,
-then tune the four leading families with recording-grouped, 3-fold GridSearchCV.
-Neither validation nor test recordings are used during tuning or selection.
+"""Model tuning (pipeline Stage 4a): top-four selection and recording-grouped three-fold GridSearchCV.
+
+The pre-trained model families were ranked on TRAIN calibration recordings; the
+four leading families were then tuned with a source-overlap-purged, stream-
+grouped three-fold search. A tuned model replaced its baseline only when the
+out-of-fold (OOF) F1 improvement guard passed. Neither validation nor test
+recordings were used during tuning or selection.
 """
 from __future__ import annotations
-from experiment_state import ExperimentState
+
 import json
+from functools import partial
 from time import perf_counter
+
 import numpy as np
 import pandas as pd
 import torch
-from sklearn.base import BaseEstimator, ClassifierMixin
+from sklearn.base import BaseEstimator, ClassifierMixin, clone
 from sklearn.metrics import f1_score
 from sklearn.model_selection import GridSearchCV, StratifiedGroupKFold
-from sklearn.base import clone
-from collections import defaultdict
-from data_processing import purge_shared_intervals
 from torch import nn
 from torch.utils.data import DataLoader, TensorDataset
-from modeling import model_scores, calibrate_neural_decoders, calibrate_fusion, save_selected_configuration
-from data_processing import create_fall_labels
-from hyperparameter_tuning import model_space
+
+from .data_processing import collect_held_sources, create_fall_labels, purge_shared_intervals
+from .experiment_state import ExperimentState
+from .hyperparameter_tuning import model_space
+from .modeling import (
+    NN_ARCHITECTURES,
+    build_optimizer,
+    calibrate_fusion,
+    calibrate_neural_decoders,
+    model_scores,
+    save_selected_configuration,
+)
+from .reporting import get_logger, save_table
+
+log = get_logger(__name__)
 
 
+# =========================================================================== #
+# Architecture options and the sklearn-compatible neural wrapper
+# =========================================================================== #
 def configure_neural_architecture(model, dropout=0.2, kernel_size=None, activation=None):
-    """Apply tunable dropout and temporal kernel widths to existing model families.
+    """Tunable dropout, activation and temporal kernel width were applied to an existing model.
 
-    Only temporal convolutions are changed; 1x1 projections are preserved.
-    Dilation-aware padding keeps temporal dimensions unchanged.
+    Only temporal convolutions were changed (1x1 projections were preserved),
+    and dilation-aware padding kept the temporal dimension unchanged. With the
+    default arguments the model was returned functionally unchanged.
     """
     if not (0 <= float(dropout) < 1):
         raise ValueError('dropout must be in [0, 1)')
@@ -66,11 +85,12 @@ def configure_neural_architecture(model, dropout=0.2, kernel_size=None, activati
 
 
 def neural_parameter_grid(cfg, name):
-    """12 candidate combinations per architecture: 3 depths x 2 LRs x 2 optimizers.
+    """The neural search grid was built: 3 depths x 2 optimizers x 2 learning rates = 12 candidates.
 
-    Weight decay and 12 training epochs remain fixed to contain CPU cost.
-    Depth 0 reproduces the original architecture; 1 and 2 explore shallower/deeper
-    TCN/BiLSTM, and extra refinement layers for convolutional networks.
+    Weight decay and the 12 training epochs were fixed to contain CPU cost.
+    Depth 0 reproduced the original architecture; depths 1 and 2 explored
+    shallower/deeper TCN and BiLSTM variants, and extra refinement layers for
+    the convolutional networks.
     """
     return {
         'depth_variant': list(cfg.get('gridsearch_neural_depth_variants', [0, 1, 2])),
@@ -80,7 +100,7 @@ def neural_parameter_grid(cfg, name):
 
 
 class NeuralWindowEstimator(ClassifierMixin, BaseEstimator):
-    """Cloneable sklearn estimator wrapping a native architecture, with fold-specific standardisation."""
+    """A cloneable sklearn estimator wrapping a native architecture, with fold-specific standardisation."""
     def __init__(self, architecture='CNN_Small', lr=0.001, weight_decay=0.0001,
                  batch_size=256, epochs=3, seed=2027, channels=56, device='cpu',
                  dropout=0.2, kernel_size=None, optimizer_name='AdamW',
@@ -103,25 +123,20 @@ class NeuralWindowEstimator(ClassifierMixin, BaseEstimator):
         self.depth_variant = depth_variant
 
     def fit(self, X, y):
-        from modeling import CNN_Small, CNN_MultiScale, TCN, BiLSTM, ResNet1D, VGG1D, AlexNet1D
-        factory = dict(CNN_Small=CNN_Small, CNN_MultiScale=CNN_MultiScale, TCN=TCN,
-                       BiLSTM=BiLSTM, ResNet1D=ResNet1D, VGG1D=VGG1D,
-                       AlexNet1D=AlexNet1D)[self.architecture]
+        """The wrapped network was trained on (N, channels, time) windows of one fold."""
+        factory = NN_ARCHITECTURES[self.architecture]
         X = np.asarray(X, np.float32)
         y = np.asarray(y, np.int64)
         self.classes_ = np.array([0, 1])
+        # Standardisation statistics were estimated from the fold's training windows only.
         self.mean_ = X.mean(axis=(0, 2), keepdims=True)
         self.std_ = np.maximum(X.std(axis=(0, 2), keepdims=True), 1e-4)
         X = np.clip((X - self.mean_) / self.std_, -8, 8)
         torch.manual_seed(self.seed)
         self.model_ = configure_neural_architecture(
             factory(channels=self.channels, depth_variant=int(self.depth_variant)), self.dropout, self.kernel_size, self.activation).to(self.device)
-        optim_cls = {"Adam": torch.optim.Adam, "AdamW": torch.optim.AdamW,
-                     "SGD": torch.optim.SGD, "RMSprop": torch.optim.RMSprop,
-                     "NAdam": torch.optim.NAdam}[self.optimizer_name]
-        extra = {'momentum': self.momentum} if self.optimizer_name in ('SGD', 'RMSprop') else {}
-        optimizer = optim_cls(self.model_.parameters(), lr=self.lr,
-                              weight_decay=self.weight_decay, **extra)
+        optimizer = build_optimizer(self.optimizer_name, self.model_.parameters(), self.lr,
+                                    self.weight_decay, self.momentum)
         weight = (min(20., max(1., float((y == 0).sum()) / max(1, (y == 1).sum())))
                   if self.positive_weight == "balanced" else float(self.positive_weight))
         loss = nn.BCEWithLogitsLoss(pos_weight=torch.tensor([weight], device=self.device))
@@ -139,6 +154,7 @@ class NeuralWindowEstimator(ClassifierMixin, BaseEstimator):
         return self
 
     def predict_proba(self, X):
+        """Class probabilities were returned as ``[1 - p, p]``."""
         X = np.clip((np.asarray(X, np.float32) - self.mean_) / self.std_, -8, 8)
         loader = DataLoader(TensorDataset(torch.from_numpy(X)), batch_size=self.batch_size)
         p = []
@@ -149,11 +165,18 @@ class NeuralWindowEstimator(ClassifierMixin, BaseEstimator):
         return np.column_stack([1-p, p])
 
     def predict(self, X):
+        """Hard labels were returned at the 0.5 threshold."""
         return (self.predict_proba(X)[:, 1] >= 0.5).astype(int)
 
 
+# =========================================================================== #
+# Sampling, shortlist and fold construction
+# =========================================================================== #
 def _sample(experiment: ExperimentState, stream_ids, cap):
-    """Extract complete temporal windows, sampled by stream; folds never split a recording."""
+    """Complete temporal windows were sampled per stream (at most ``cap``, half falls where possible).
+
+    Folds were later grouped by stream, so a recording was never split.
+    """
     rng = np.random.default_rng(experiment.RANDOM_SEED)
     Xs, ys, gs, ts = [], [], [], []
     radius = experiment.NN_WINDOW_BINS // 2
@@ -177,11 +200,11 @@ def _sample(experiment: ExperimentState, stream_ids, cap):
 
 
 def _calibration_ranking(experiment: ExperimentState):
-    """Compare initial models on TRAIN calibration streams unseen during fitting.
+    """The initial models were compared on TRAIN calibration streams unseen during fitting.
 
-    Classical models are re-fit temporarily on disjoint NN_FIT streams because the
-    Stage 3 full classical classifiers have already seen NN_CALIB recordings.
-    Neural models already exclude those calibration recordings from training.
+    Classical models were temporarily re-fitted on the disjoint NN_FIT streams,
+    because the Stage-3 classical classifiers had already seen the NN_CALIB
+    recordings. Neural models already excluded those recordings from training.
     """
     sids = list(experiment.NN_CALIB_IDS)
     features = {sid: experiment.X_all[sid] for sid in sids}
@@ -189,56 +212,61 @@ def _calibration_ranking(experiment: ExperimentState):
     rows = []
     names = [n for n in dict.fromkeys([*experiment.MODEL_NAMES, *experiment.NN_MODEL_NAMES])
              if n != 'GradientBoostingHoldout']
-    # Train fair temporary classical baselines on the neural fit subset ONLY.
+    # Fair temporary classical baselines were trained on the neural fit subset ONLY
+    # (at most 1,200 leakage-safe bins per stream).
     rng = np.random.default_rng(experiment.RANDOM_SEED)
     Xs, ys = [], []
     for sid in experiment.NN_FIT_IDS:
         labels, eligible = create_fall_labels(experiment, sid, len(experiment.X_all[sid]),
                                                experiment.truth, experiment.BIN_S)
         allowed = np.flatnonzero(eligible & experiment.NN_TRAIN_ALLOWED[sid])
-        if not len(allowed):continue
-        idx = rng.choice(allowed, size=min(1200,len(allowed)), replace=False)
-        Xs.append(experiment.X_all[sid][idx]);ys.append(labels[idx])
-    if not Xs:raise RuntimeError('No leakage-safe training records for calibration shortlist')
+        if not len(allowed):
+            continue
+        idx = rng.choice(allowed, size=min(1200, len(allowed)), replace=False)
+        Xs.append(experiment.X_all[sid][idx])
+        ys.append(labels[idx])
+    if not Xs:
+        raise RuntimeError('No leakage-safe training records for calibration shortlist')
     Xfit, yfit = np.concatenate(Xs), np.concatenate(ys)
-    if len(np.unique(yfit)) < 2:raise RuntimeError('Shortlist training subset lacks a class')
+    if len(np.unique(yfit)) < 2:
+        raise RuntimeError('Shortlist training subset lacks a class')
     for name in names:
         if name in experiment.NN_MODEL_NAMES:
             scores = model_scores(experiment, name, features, normal)
         else:
             family = 'GradientBoosting' if name.startswith('GradientBoosting') else name
             estimator, _ = model_space(experiment.RANDOM_SEED)[family]
-            estimator.fit(Xfit,yfit)
-            scores = {sid:estimator.predict_proba(features[sid])[:,1] for sid in sids}
+            estimator.fit(Xfit, yfit)
+            scores = {sid: estimator.predict_proba(features[sid])[:, 1] for sid in sids}
+        # Bin-level F1 at 0.5 was computed over the valid calibration bins.
         y, p = [], []
         for sid in sids:
             labels, valid = create_fall_labels(experiment, sid, len(features[sid]),
                                                experiment.truth, experiment.BIN_S)
-            y.extend(labels[valid].tolist());p.extend(np.asarray(scores[sid])[valid].tolist())
-        f1 = f1_score(y, np.asarray(p)>=0.5, zero_division=0) if len(set(y))>1 else np.nan
-        rows.append({'Model':name,'Family':'Neural' if name in experiment.NN_MODEL_NAMES else 'Classical',
-                     'Training calibration F1':f1})
-    return pd.DataFrame(rows).sort_values('Training calibration F1',ascending=False)
+            y.extend(labels[valid].tolist())
+            p.extend(np.asarray(scores[sid])[valid].tolist())
+        f1 = f1_score(y, np.asarray(p) >= 0.5, zero_division=0) if len(set(y)) > 1 else np.nan
+        rows.append({'Model': name, 'Family': 'Neural' if name in experiment.NN_MODEL_NAMES else 'Classical',
+                     'Training calibration F1': f1})
+    return pd.DataFrame(rows).sort_values('Training calibration F1', ascending=False)
 
 
 def _safe_splits(experiment: ExperimentState, y, groups, indices):
-    """Stream-held-out 3-fold CV with train-only source overlap purging.
+    """Stream-held-out 3-fold CV splits were built with train-only source-overlap purging.
 
-    A fold's test streams are never used for fitting. For train streams, source
-    intervals shared with test streams are masked (with an embargo that also
-    accommodates temporal windows). The validation fold stays complete.
+    A fold's held-out streams were never used for fitting. For the fitting
+    streams, source intervals shared with held-out streams were masked with an
+    embargo that also covered the temporal window. The held-out fold stayed complete.
     """
     splitter = StratifiedGroupKFold(n_splits=3, shuffle=True, random_state=experiment.RANDOM_SEED)
     output, rows = [], []
     composition = experiment.composition_by_sid
     margin = max(10., experiment.NN_WINDOW_BINS * experiment.BIN_S / 2)
     for fold, (train, val) in enumerate(splitter.split(np.zeros(len(y)), y, groups), 1):
-        train_streams = set(groups[train]); val_streams = set(groups[val])
+        train_streams = set(groups[train])
+        val_streams = set(groups[val])
         assert not train_streams.intersection(val_streams)
-        held = defaultdict(list)
-        for sid in val_streams:
-            for segment in composition[sid]:
-                held[segment['path']].append((segment['source_t0'], segment['source_t1']))
+        held = collect_held_sources(composition, val_streams)
         masks = {}
         for sid in train_streams:
             masks[sid], _ = purge_shared_intervals(
@@ -247,16 +275,18 @@ def _safe_splits(experiment: ExperimentState, y, groups, indices):
         if not len(safe) or len(np.unique(y[safe])) != 2 or len(np.unique(y[val])) != 2:
             raise ValueError(f'Fold {fold}: insufficient positive/negative windows after source-overlap purging; revise folds or sampling')
         output.append((safe, val))
-        rows.append({'Fold':fold,'Train windows before purge':len(train),
-                     'Train windows after purge':len(safe),'Purged windows':len(train)-len(safe),
-                     'Validation windows':len(val),'Train streams':len(train_streams),
-                     'Validation streams':len(val_streams),'Train positives':int(y[safe].sum()),
-                     'Validation positives':int(y[val].sum()),'Source embargo (s)':margin})
+        rows.append({'Fold': fold, 'Train windows before purge': len(train),
+                     'Train windows after purge': len(safe), 'Purged windows': len(train)-len(safe),
+                     'Validation windows': len(val), 'Train streams': len(train_streams),
+                     'Validation streams': len(val_streams), 'Train positives': int(y[safe].sum()),
+                     'Validation positives': int(y[val].sum()), 'Source embargo (s)': margin})
+        log.info('  Fold %d | fit windows %d -> %d after purge | held-out windows %d | streams %d/%d',
+                 fold, len(train), len(safe), len(val), len(train_streams), len(val_streams))
     return output, pd.DataFrame(rows)
 
 
 def _oof_predictions(estimator, params, features, y, splits):
-    """Every prediction is generated by a different model, fit without its fold."""
+    """OOF probabilities were generated; each fold's predictions came from a model fitted without it."""
     oof = np.full(len(y), np.nan, dtype=float)
     per_fold = []
     for fold, (train, held) in enumerate(splits, 1):
@@ -264,31 +294,44 @@ def _oof_predictions(estimator, params, features, y, splits):
         candidate.fit(features[train], y[train])
         probabilities = candidate.predict_proba(features[held])[:, 1]
         oof[held] = probabilities
-        per_fold.append({'Fold':fold,'F1':f1_score(y[held], probabilities>=0.5,zero_division=0)})
+        per_fold.append({'Fold': fold, 'F1': f1_score(y[held], probabilities >= 0.5, zero_division=0)})
         del candidate
     if not np.isfinite(oof).all():
         raise RuntimeError('OOF predictions missing for some windows')
     return oof, per_fold
 
 
-def run_stage4_tuning(experiment: ExperimentState):
+# =========================================================================== #
+# Model-tuning driver
+# =========================================================================== #
+def run_model_tuning(experiment: ExperimentState):
+    """The top four model families were shortlisted, tuned with grouped 3-fold CV and conditionally replaced."""
     cfg = experiment.settings
     if not experiment.RUN_FULL_TRAINING or not cfg.get('gridsearch_enabled', True):
-        print('Stage 4 tuning disabled or checkpoint-reuse mode.')
+        log.info('Model tuning disabled or checkpoint-reuse mode.')
         return
     experiment.TUNED_PARAMETERS = {}
+
+    # Step 1: models were ranked on unseen TRAIN calibration streams.
     ranking = _calibration_ranking(experiment)
-    ranking.to_csv(experiment.REPORT_DIR/'stage4_model_shortlist.csv', index=False)
+    save_table(experiment, ranking, 'model_tuning_shortlist.csv',
+               title='Model-tuning shortlist (training calibration F1)', log_contents=True, float_digits=4)
     top = ranking.head(4)['Model'].tolist()
-    if len(top) != 4: raise ValueError('Need four models for Stage 4')
-    print('Stage 4 shortlisted:', top)
+    if len(top) != 4:
+        raise ValueError('Model tuning needs four shortlisted models')
+    log.info('Shortlisted for tuning: %s', ', '.join(top))
+
+    # Step 2: grouped, purged folds were built from sampled training windows.
     X, y, groups, indices = _sample(experiment, experiment.NN_FIT_IDS,
                                     int(cfg.get('gridsearch_max_bins_per_stream', 160)))
+    log.info('Tuning windows: %d (%d falls) from %d streams', len(y), int(y.sum()), len(np.unique(groups)))
     splits, fold_table = _safe_splits(experiment, y, groups, indices)
     fold_table.to_csv(experiment.REPORT_DIR/'gridsearch_fold_configuration.csv', index=False)
     rows, candidates, timing, oof_rows, oof_fold_rows = [], [], [], [], []
     minimum_gain = float(cfg.get('gridsearch_min_f1_gain', 0.02))
-    for name in top:
+
+    # Step 3: each shortlisted family was tuned and compared with its baseline.
+    for position, name in enumerate(top, start=1):
         neural = name in experiment.NN_MODEL_NAMES
         if neural:
             est = NeuralWindowEstimator(architecture=name, seed=experiment.RANDOM_SEED,
@@ -300,98 +343,113 @@ def run_stage4_tuning(experiment: ExperimentState):
         else:
             family = 'GradientBoosting' if name.startswith('GradientBoosting') else name
             est, _ = model_space(experiment.RANDOM_SEED)[family]
-            # Critical: data are (N,channels,time). Classical models use (N,channels).
+            # Windows were (N, channels, time); classical models used the centre bin (N, channels).
             features = X[:, :, experiment.NN_WINDOW_BINS//2]
             if family == 'RandomForest':
-                grid = {'n_estimators':[100,200], 'min_samples_leaf':[2,5]}
+                grid = {'n_estimators': [100, 200], 'min_samples_leaf': [2, 5]}
             elif family == 'GradientBoosting':
-                grid = {'learning_rate':[0.03,0.06], 'max_leaf_nodes':[15,31]}
+                grid = {'learning_rate': [0.03, 0.06], 'max_leaf_nodes': [15, 31]}
             else:
-                grid = {'clf__C':[0.3,1.,3.]}
+                grid = {'clf__C': [0.3, 1., 3.]}
+        n_candidates = int(np.prod([len(v) for v in grid.values()]))
+        log.info('[%d/4] Tuning %s (%s) | %d candidates x 3 folds',
+                 position, name, 'neural' if neural else 'classical', n_candidates)
         started = perf_counter()
-        # Assess baseline fairly on the same held-out folds before tuning.
+        # The baseline was assessed on the same held-out folds before tuning.
         baseline_oof, baseline_folds = _oof_predictions(est, {}, features, y, splits)
         baseline_mean = float(np.mean([v['F1'] for v in baseline_folds]))
-        baseline_global = f1_score(y, baseline_oof>=0.5, zero_division=0)
+        baseline_global = f1_score(y, baseline_oof >= 0.5, zero_division=0)
         search = GridSearchCV(est, grid, cv=splits, scoring='f1', refit=False,
-            n_jobs=1 if neural else int(cfg.get('gridsearch_jobs',1)), error_score='raise')
+            n_jobs=1 if neural else int(cfg.get('gridsearch_jobs', 1)), error_score='raise')
         search.fit(features, y)
         best = search.best_params_
         tuned_mean = float(search.best_score_)
-        # Explicit OOF probabilities for the winning configuration.
+        # Explicit OOF probabilities were produced for the winning configuration.
         tuned_oof, tuned_folds = _oof_predictions(est, best, features, y, splits)
-        tuned_global = f1_score(y,tuned_oof>=0.5,zero_division=0)
-        # Prevent a noisy CV win replacing a stronger baseline.
+        tuned_global = f1_score(y, tuned_oof >= 0.5, zero_division=0)
+        # A noisy CV win was prevented from replacing a stronger baseline.
         accepted = bool(tuned_mean >= baseline_mean + minimum_gain and
                         tuned_global >= baseline_global)
         gain = tuned_mean-baseline_mean
-        rows.append({'Model':name,'Family':'Neural' if neural else 'Classical',
-           'Baseline mean CV F1':baseline_mean,'Best mean CV F1':tuned_mean,
-           'Baseline pooled OOF F1':baseline_global,'Tuned pooled OOF F1':tuned_global,
-           'CV F1 improvement':gain,'Accepted tuned model':accepted,
-           'Best parameters':json.dumps(best,sort_keys=True),'Candidates':len(search.cv_results_['params']),
-           'Folds':3})
-        d = pd.DataFrame(search.cv_results_);d.insert(0,'Model',name);candidates.append(d)
-        timing.append({'Model':name,'Tuning seconds':perf_counter()-started,
-                       'Candidates':len(d),'Folds':3,'Samples':len(y)})
+        rows.append({'Model': name, 'Family': 'Neural' if neural else 'Classical',
+           'Baseline mean CV F1': baseline_mean, 'Best mean CV F1': tuned_mean,
+           'Baseline pooled OOF F1': baseline_global, 'Tuned pooled OOF F1': tuned_global,
+           'CV F1 improvement': gain, 'Accepted tuned model': accepted,
+           'Best parameters': json.dumps(best, sort_keys=True), 'Candidates': len(search.cv_results_['params']),
+           'Folds': 3})
+        d = pd.DataFrame(search.cv_results_)
+        d.insert(0, 'Model', name)
+        candidates.append(d)
+        timing.append({'Model': name, 'Tuning seconds': perf_counter()-started,
+                       'Candidates': len(d), 'Folds': 3, 'Samples': len(y)})
+        log.info('%s | baseline CV F1=%.4f | best CV F1=%.4f | gain=%+.4f | best=%s | %.1fs',
+                 name, baseline_mean, tuned_mean, gain, json.dumps(best, sort_keys=True),
+                 timing[-1]['Tuning seconds'])
         for i in range(len(y)):
-            oof_rows.append({'Model':name,'Stream':groups[i],'Bin index':int(indices[i]),
-                 'Label':int(y[i]),'Baseline OOF probability':float(baseline_oof[i]),
-                 'Tuned OOF probability':float(tuned_oof[i])})
-        for bf,tf in zip(baseline_folds,tuned_folds):
-            oof_fold_rows.append({'Model':name,'Fold':bf['Fold'],
-                    'Baseline F1':bf['F1'],'Tuned F1':tf['F1']})
-        # BiLSTM's original training and checkpoint selection are a controlled
-        # baseline. OOF window-level F1 is not enough to replace an event detector.
-        # Still compute/report all BiLSTM tuning candidates and OOF predictions.
+            oof_rows.append({'Model': name, 'Stream': groups[i], 'Bin index': int(indices[i]),
+                 'Label': int(y[i]), 'Baseline OOF probability': float(baseline_oof[i]),
+                 'Tuned OOF probability': float(tuned_oof[i])})
+        for bf, tf in zip(baseline_folds, tuned_folds):
+            oof_fold_rows.append({'Model': name, 'Fold': bf['Fold'],
+                    'Baseline F1': bf['F1'], 'Tuned F1': tf['F1']})
+        # The original BiLSTM training and checkpoint selection were a controlled
+        # baseline: OOF window-level F1 alone was not sufficient to replace an
+        # event detector. Its tuning candidates and OOF predictions were still reported.
         if name == 'BiLSTM' and not bool(cfg.get('gridsearch_replace_bilstm', False)):
             accepted = False
             rows[-1]['Accepted tuned model'] = False
             rows[-1]['Decision reason'] = 'BiLSTM baseline protected; OOF comparison only'
-            print('BiLSTM: retained original pretrained model; OOF tuning is diagnostic only')
+            log.info('BiLSTM: retained original pretrained model; OOF tuning is diagnostic only')
         else:
             rows[-1]['Decision reason'] = ('OOF F1 gain accepted' if accepted else 'Insufficient OOF F1 gain')
         if not accepted:
-            print(f'{name}: keep original (CV baseline={baseline_mean:.4f}, tuned={tuned_mean:.4f})')
+            log.info('%s: original kept (CV baseline=%.4f, tuned=%.4f)', name, baseline_mean, tuned_mean)
             continue
+
+        # Step 4: an accepted configuration was retrained with the full Stage-3 protocol.
         if neural:
-            # Only tune settings that will actually be used by the final trainer.
-            overrides = {'NN_LEARNING_RATE':best.get('lr',est.lr),
-                         'NN_WEIGHT_DECAY':best.get('weight_decay',est.weight_decay),
-                         'NN_TUNED_OPTIMIZER':best.get('optimizer_name',est.optimizer_name),
-                         'NN_TUNED_DEPTH_VARIANT':int(best.get('depth_variant',0))}
-            previous = {key:getattr(experiment,key,None) for key in overrides}
-            for key,value in overrides.items():setattr(experiment,key,value)
+            # Only settings actually used by the final trainer were overridden.
+            overrides = {'NN_LEARNING_RATE': best.get('lr', est.lr),
+                         'NN_WEIGHT_DECAY': best.get('weight_decay', est.weight_decay),
+                         'NN_TUNED_OPTIMIZER': best.get('optimizer_name', est.optimizer_name),
+                         'NN_TUNED_DEPTH_VARIANT': int(best.get('depth_variant', 0))}
+            previous = {key: getattr(experiment, key, None) for key in overrides}
+            for key, value in overrides.items():
+                setattr(experiment, key, value)
             try:
-                from modeling import train_neural_model, save_neural_checkpoint
-                trained, curve, info = train_neural_model(experiment,name)
+                from .modeling import save_neural_checkpoint, train_neural_model
+                trained, curve, info = train_neural_model(experiment, name)
                 experiment.NN_TRAINED[name] = trained
                 experiment.NN_LEARNING_CURVES[name] = curve
                 info['tuned_hyperparameters'] = overrides
-                save_neural_checkpoint(experiment,name,trained,curve,info)
+                save_neural_checkpoint(experiment, name, trained, curve, info)
             finally:
-                for key,value in previous.items():
+                # The shared settings were restored for the remaining models.
+                for key, value in previous.items():
                     if value is None:
-                        delattr(experiment,key)
+                        delattr(experiment, key)
                     else:
-                        setattr(experiment,key,value)
+                        setattr(experiment, key, value)
         else:
-            from functools import partial
-            from modeling import fit_and_save_classical
-            from hyperparameter_tuning import fit_tuned
+            from .hyperparameter_tuning import fit_tuned
+            from .modeling import fit_and_save_classical
             experiment.TUNED_PARAMETERS[family] = best
-            fit_and_save_classical(experiment,name,partial(fit_tuned,experiment,family),
-                                   tune_boundary=(name=='GradientBoosting'))
-            if name=='GradientBoosting' and 'GradientBoostingHoldout' in experiment.CLASSICAL_MODELS:
-                experiment.CLASSICAL_MODELS['GradientBoostingHoldout']=experiment.CLASSICAL_MODELS[name]
-        print(f'Accepted tuned {name}: baseline CV F1={baseline_mean:.4f}, tuned CV F1={tuned_mean:.4f}')
-    pd.DataFrame(rows).to_csv(experiment.REPORT_DIR/'gridsearch_top4_best_parameters.csv',index=False)
-    pd.concat(candidates,ignore_index=True).to_csv(experiment.REPORT_DIR/'gridsearch_all_candidates.csv',index=False)
-    pd.DataFrame(timing).to_csv(experiment.REPORT_DIR/'stage4_tuning_benchmark_configuration.csv',index=False)
-    pd.DataFrame(oof_rows).to_csv(experiment.REPORT_DIR/'stage4_oof_predictions.csv',index=False)
-    pd.DataFrame(oof_fold_rows).to_csv(experiment.REPORT_DIR/'stage4_oof_fold_f1.csv',index=False)
-    experiment.STAGE4_TOP4=top
-    if any(n in experiment.NN_MODEL_NAMES and next(r['Accepted tuned model'] for r in rows if r['Model']==n) for n in top):
+            fit_and_save_classical(experiment, name, partial(fit_tuned, experiment, family),
+                                   tune_boundary=(name == 'GradientBoosting'))
+            if name == 'GradientBoosting' and 'GradientBoostingHoldout' in experiment.CLASSICAL_MODELS:
+                experiment.CLASSICAL_MODELS['GradientBoostingHoldout'] = experiment.CLASSICAL_MODELS[name]
+        log.info('Accepted tuned %s: baseline CV F1=%.4f, tuned CV F1=%.4f', name, baseline_mean, tuned_mean)
+
+    # Step 5: search records were stored and the decoders/fusion were refreshed.
+    save_table(experiment, pd.DataFrame(rows), 'gridsearch_top4_best_parameters.csv',
+               title='Model-tuning decisions', log_contents=True, float_digits=4)
+    pd.concat(candidates, ignore_index=True).to_csv(experiment.REPORT_DIR/'gridsearch_all_candidates.csv', index=False)
+    pd.DataFrame(timing).to_csv(experiment.REPORT_DIR/'model_tuning_timing.csv', index=False)
+    pd.DataFrame(oof_rows).to_csv(experiment.REPORT_DIR/'model_tuning_oof_predictions.csv', index=False)
+    pd.DataFrame(oof_fold_rows).to_csv(experiment.REPORT_DIR/'model_tuning_oof_fold_f1.csv', index=False)
+    experiment.TUNING_TOP4 = top
+    if any(n in experiment.NN_MODEL_NAMES and next(r['Accepted tuned model'] for r in rows if r['Model'] == n) for n in top):
+        log.info('A neural model was replaced; neural decoders were recalibrated.')
         calibrate_neural_decoders(experiment)
     calibrate_fusion(experiment)
     save_selected_configuration(experiment)

@@ -1,42 +1,50 @@
-"""Classical and neural model training with event-decoder calibration.
-Calibration uses the original training-only separation and model settings."""
-from __future__ import annotations
-from experiment_state import ExperimentState
+"""Stage 3 modelling: classical and neural fall detectors with event-decoder calibration.
 
-from collections import defaultdict
+Every model produced a fall probability per 0.2 s bin. A calibrated *decoder*
+(threshold, minimum duration, merge gap, smoothing) then converted those
+probabilities into fall events. All calibration used training recordings only,
+with source-overlap purging between fitting and held-out streams.
+"""
+from __future__ import annotations
+
+import json
+import shutil
+import time
 from dataclasses import asdict, dataclass
 from functools import partial
 from itertools import product
-from scipy.ndimage import maximum_filter1d, uniform_filter1d
-from sklearn.ensemble import HistGradientBoostingClassifier
-from sklearn.metrics import average_precision_score, f1_score
-from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
+
 import joblib
-import shutil
-import json
-import matplotlib
-matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import time
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from scipy.ndimage import maximum_filter1d, uniform_filter1d
+from sklearn.metrics import average_precision_score
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 
-from hyperparameter_tuning import fit_tuned
-
-from data_processing import (
+from .data_processing import (
+    collect_held_sources,
     create_fall_labels,
     load_training_composition,
     purge_shared_intervals,
-    save_chart,
-    save_table,
     stream_id_from_path,
 )
+from .experiment_state import ExperimentState
+from .hyperparameter_tuning import fit_tuned
+from .reporting import fmt_metric, get_logger, record_file, save_chart, save_table
 
+log = get_logger(__name__)
+
+
+# =========================================================================== #
+# Decoder configuration objects
+# =========================================================================== #
 @dataclass(frozen=True)
 class Decoder:
+    """Post-processing settings that turned bin probabilities into events."""
     threshold: float = 0.5
     min_duration: float = 0.4
     merge_gap: float = 0.4
@@ -45,12 +53,16 @@ class Decoder:
 
 @dataclass(frozen=True)
 class BoundaryCorrection:
+    """Constant start/end offsets (seconds) subtracted from decoded events."""
     start_s: float = 0.0
     end_s: float = 0.0
 
 
+# =========================================================================== #
+# Datasets for temporal windows
+# =========================================================================== #
 class CenterWindowDataset(Dataset):
-    """Return a temporal radar window and its centre-bin fall label."""
+    """A temporal radar window and its centre-bin fall label were returned per sample."""
 
     def __init__(self, ids, normalized, labels, eligible, window_bins):
         if window_bins < 1 or window_bins % 2 == 0:
@@ -58,6 +70,7 @@ class CenterWindowDataset(Dataset):
         self.radius = window_bins // 2
         self.window_bins = window_bins
         self.stream_ids = list(ids)
+        # Streams were edge-padded so that every bin could be a window centre.
         self.stacked = [np.pad(
             normalized[sid],
             ((self.radius, self.radius), (0, 0)),
@@ -84,7 +97,7 @@ class CenterWindowDataset(Dataset):
 
 
 class IndexSubset(Dataset):
-    """Select particular samples from an existing dataset."""
+    """Particular samples of an existing dataset were selected."""
 
     def __init__(self, base, indices):
         self.base = base
@@ -97,7 +110,28 @@ class IndexSubset(Dataset):
         return self.base[int(self.indices[index])]
 
 
-class CNN_Small(nn.Module):
+# =========================================================================== #
+# Neural architectures (input: N x 56 features x 31 bins)
+# =========================================================================== #
+# ``depth_variant=0`` reproduced every original architecture exactly and was
+# checkpoint-compatible; variants 1 and 2 were only used by model tuning.
+
+def refinement_layers(channels, depth_variant):
+    """Optional residual 3-tap refinement layers were built (``None`` for depth_variant 0)."""
+    return nn.Sequential(*[nn.Sequential(
+        nn.Conv1d(channels, channels, 3, padding=1), nn.GELU()
+    ) for _ in range(int(depth_variant))]) if depth_variant else None
+
+
+class RefinableNet(nn.Module):
+    """Base class of the CNN families that accepted optional refinement layers."""
+
+    def _refine(self, h):
+        # The refinement was only applied when depth_variant > 0.
+        return h + self.extra_layers(h) if self.extra_layers else h
+
+
+class CNN_Small(RefinableNet):
     """Three temporal convolution layers with centre-bin classification."""
 
     def __init__(self, channels=56, depth_variant=0):
@@ -114,13 +148,7 @@ class CNN_Small(nn.Module):
         )
         self.head = nn.Sequential(nn.Dropout(0.2), nn.Linear(128, 48), nn.GELU(), nn.Linear(48, 1))
 
-        self.extra_layers = nn.Sequential(*[nn.Sequential(
-            nn.Conv1d(64, 64, 3, padding=1), nn.GELU()
-        ) for _ in range(int(depth_variant))]) if depth_variant else None
-
-    # Optional extra convolutional layers; depth_variant=0 reproduces original architecture.
-    def _refine(self, h):
-        return h + self.extra_layers(h) if self.extra_layers else h
+        self.extra_layers = refinement_layers(64, depth_variant)
 
     def forward(self, x):
         h = self._refine(self.layers(x))
@@ -129,7 +157,7 @@ class CNN_Small(nn.Module):
         return self.head(torch.cat((centre, pooled), dim=1)).squeeze(-1)
 
 
-class CNN_MultiScale(nn.Module):
+class CNN_MultiScale(RefinableNet):
     """Parallel temporal filters for short-, medium- and longer-term motion."""
 
     def __init__(self, channels=56, depth_variant=0):
@@ -149,13 +177,7 @@ class CNN_MultiScale(nn.Module):
         )
         self.head = nn.Sequential(nn.Dropout(0.2), nn.Linear(144, 64), nn.GELU(), nn.Linear(64, 1))
 
-        self.extra_layers = nn.Sequential(*[nn.Sequential(
-            nn.Conv1d(72, 72, 3, padding=1), nn.GELU()
-        ) for _ in range(int(depth_variant))]) if depth_variant else None
-
-    # Optional extra convolutional layers; depth_variant=0 reproduces original architecture.
-    def _refine(self, h):
-        return h + self.extra_layers(h) if self.extra_layers else h
+        self.extra_layers = refinement_layers(72, depth_variant)
 
     def forward(self, x):
         h = torch.cat([branch(x) for branch in self.branches], dim=1)
@@ -167,7 +189,7 @@ class CNN_MultiScale(nn.Module):
 
 
 class DilatedResidualBlock(nn.Module):
-    """Pre-norm dilated residual block with dropout."""
+    """Dilated residual block with GroupNorm and dropout."""
 
     def __init__(self, channels, dilation, dropout=0.1):
         super().__init__()
@@ -185,7 +207,10 @@ class DilatedResidualBlock(nn.Module):
 
 
 class TCN(nn.Module):
-    """Non-causal TCN: local stem, dilated residual blocks, centre+mean+max head."""
+    """Non-causal TCN: local stem, dilated residual blocks and a centre+mean+max head.
+
+    depth_variant 0 / 1 / 2 used 3 / 2 / 4 residual blocks (dilations 1, 2, 4, ...).
+    """
 
     def __init__(self, channels=56, depth_variant=0):
         super().__init__()
@@ -207,7 +232,10 @@ class TCN(nn.Module):
 
 
 class BiLSTM(nn.Module):
-    """Bidirectional LSTM using past and future radar-motion context."""
+    """Bidirectional LSTM using past and future radar-motion context.
+
+    depth_variant 0 / 1 / 2 used 2 / 1 / 3 LSTM layers (hidden size 64).
+    """
 
     def __init__(self, channels=56, depth_variant=0):
         super().__init__()
@@ -229,7 +257,7 @@ class BiLSTM(nn.Module):
 
 
 class ResidualBlock1D(nn.Module):
-    """Residual convolutional block with an optional channel projection."""
+    """Residual convolutional block with an optional 1x1 channel projection."""
 
     def __init__(self, in_channels, out_channels, kernel_size=3):
         super().__init__()
@@ -251,7 +279,7 @@ class ResidualBlock1D(nn.Module):
         return F.gelu(self.layers(x) + self.shortcut(x))
 
 
-class ResNet1D(nn.Module):
+class ResNet1D(RefinableNet):
     """Residual temporal CNN for learning radar-motion patterns."""
 
     def __init__(self, channels=56, depth_variant=0):
@@ -270,13 +298,7 @@ class ResNet1D(nn.Module):
         )
         self.head = nn.Sequential(nn.Dropout(0.2), nn.Linear(256, 64), nn.GELU(), nn.Linear(64, 1))
 
-        self.extra_layers = nn.Sequential(*[nn.Sequential(
-            nn.Conv1d(128, 128, 3, padding=1), nn.GELU()
-        ) for _ in range(int(depth_variant))]) if depth_variant else None
-
-    # Optional extra convolutional layers; depth_variant=0 reproduces original architecture.
-    def _refine(self, h):
-        return h + self.extra_layers(h) if self.extra_layers else h
+        self.extra_layers = refinement_layers(128, depth_variant)
 
     def forward(self, x):
         h = self._refine(self.blocks(self.stem(x)))
@@ -285,7 +307,7 @@ class ResNet1D(nn.Module):
         return self.head(torch.cat((centre, pooled), dim=1)).squeeze(-1)
 
 
-class VGG1D(nn.Module):
+class VGG1D(RefinableNet):
     """VGG-inspired temporal CNN using stacked small-kernel convolutions."""
 
     def __init__(self, channels=56, depth_variant=0):
@@ -320,13 +342,7 @@ class VGG1D(nn.Module):
             nn.Linear(128, 1)
         )
 
-        self.extra_layers = nn.Sequential(*[nn.Sequential(
-            nn.Conv1d(256, 256, 3, padding=1), nn.GELU()
-        ) for _ in range(int(depth_variant))]) if depth_variant else None
-
-    # Optional extra convolutional layers; depth_variant=0 reproduces original architecture.
-    def _refine(self, h):
-        return h + self.extra_layers(h) if self.extra_layers else h
+        self.extra_layers = refinement_layers(256, depth_variant)
 
     def forward(self, x):
         h = self._refine(self.features(x))
@@ -335,7 +351,7 @@ class VGG1D(nn.Module):
         return self.head(torch.cat((centre, pooled), dim=1)).squeeze(-1)
 
 
-class AlexNet1D(nn.Module):
+class AlexNet1D(RefinableNet):
     """AlexNet-inspired temporal CNN with progressively smaller kernels."""
 
     def __init__(self, channels=56, depth_variant=0):
@@ -362,13 +378,7 @@ class AlexNet1D(nn.Module):
             nn.Linear(128, 1)
         )
 
-        self.extra_layers = nn.Sequential(*[nn.Sequential(
-            nn.Conv1d(128, 128, 3, padding=1), nn.GELU()
-        ) for _ in range(int(depth_variant))]) if depth_variant else None
-
-    # Optional extra convolutional layers; depth_variant=0 reproduces original architecture.
-    def _refine(self, h):
-        return h + self.extra_layers(h) if self.extra_layers else h
+        self.extra_layers = refinement_layers(128, depth_variant)
 
     def forward(self, x):
         h = self._refine(self.features(x))
@@ -377,8 +387,33 @@ class AlexNet1D(nn.Module):
         return self.head(torch.cat((centre, pooled), dim=1)).squeeze(-1)
 
 
+# Single registry of the seven architectures (used for training, inspection and model tuning).
+NN_ARCHITECTURES = {
+    'CNN_Small': CNN_Small,
+    'CNN_MultiScale': CNN_MultiScale,
+    'TCN': TCN,
+    'BiLSTM': BiLSTM,
+    'ResNet1D': ResNet1D,
+    'VGG1D': VGG1D,
+    'AlexNet1D': AlexNet1D
+}
+
+OPTIMIZERS = {'Adam': torch.optim.Adam, 'AdamW': torch.optim.AdamW,
+              'SGD': torch.optim.SGD, 'RMSprop': torch.optim.RMSprop,
+              'NAdam': torch.optim.NAdam}
+
+
+def build_optimizer(name, parameters, lr, weight_decay, momentum=0.9):
+    """A torch optimizer was created by name; momentum was only passed to SGD/RMSprop."""
+    extra = {'momentum': momentum} if name in ('SGD', 'RMSprop') else {}
+    return OPTIMIZERS[name](parameters, lr=lr, weight_decay=weight_decay, **extra)
+
+
+# =========================================================================== #
+# Classical models: data preparation, OOF calibration and persistence
+# =========================================================================== #
 def prepare_training_data(experiment: ExperimentState, paths, features_cache, truth, bin_s: float=0.2):
-    """Combine labelled, valid bins at the selected temporal resolution."""
+    """Labelled, valid bins of the given recordings were combined into one training matrix."""
     all_features = []
     all_labels = []
     for path in paths:
@@ -398,41 +433,15 @@ def prepare_training_data(experiment: ExperimentState, paths, features_cache, tr
     counts = np.bincount(y_train, minlength=2)
     if np.any(counts == 0):
         raise ValueError(f'Training requires both classes. Counts: {counts}')
-    print(f'Training samples: {len(y_train):,}')
-    print(f'Fall bins: {counts[1]:,}')
-    print(f'Non-fall bins: {counts[0]:,}')
-    print(f'Features: {X_train.shape[1]}')
+    log.info('Training samples: %s | fall bins: %s | non-fall bins: %s | features: %d',
+             f'{len(y_train):,}', f'{counts[1]:,}', f'{counts[0]:,}', X_train.shape[1])
     return (X_train, y_train)
 
 
-def train_gradient_boosting(experiment: ExperimentState, X_train, y_train):
-    """Train a weighted classifier for fall/non-fall prediction."""
-    positives = np.sum(y_train == 1)
-    negatives = np.sum(y_train == 0)
-    positive_weight = np.clip(np.sqrt(negatives / positives), 3.0, 12.0)
-    sample_weights = np.where(y_train == 1, positive_weight, 1.0)
-    model = HistGradientBoostingClassifier(
-        max_iter=300,
-        learning_rate=0.06,
-        max_leaf_nodes=15,
-        min_samples_leaf=35,
-        l2_regularization=5.0,
-        max_bins=127,
-        early_stopping=False,
-        random_state=experiment.RANDOM_SEED
-    )
-    model.fit(X_train, y_train, sample_weight=sample_weights)
-    print('\nGradient Boosting training completed.')
-    print(f'Positive class weight: {positive_weight:.2f}')
-    return model
-
-
 def fit_purged_fold(experiment: ExperimentState, model_fit, fitting_paths, held_paths):
+    """One OOF fold was fitted after purging source material shared with its held-out streams."""
     held_ids = {stream_id_from_path(experiment, p) for p in held_paths}
-    held_sources = defaultdict(list)
-    for sid in held_ids:
-        for segment in experiment.composition_by_sid[sid]:
-            held_sources[segment['path']].append((segment['source_t0'], segment['source_t1']))
+    held_sources = collect_held_sources(experiment.composition_by_sid, held_ids)
     x_parts, y_parts = ([], [])
     eligible_count, purged_count = (0, 0)
     for path in fitting_paths:
@@ -473,12 +482,15 @@ def fit_purged_fold(experiment: ExperimentState, model_fit, fitting_paths, held_
 
 
 def training_oof_scores(experiment: ExperimentState, model_fit, n_folds=3):
+    """Out-of-fold probabilities were produced for every training stream (interleaved 3 folds)."""
     all_scores, fold_records = ({}, [])
     for fold in range(n_folds):
         held = experiment.train_paths[fold::n_folds]
         fit = [p for p in experiment.train_paths if p not in held]
         model, report = fit_purged_fold(experiment, model_fit, fit, held)
         fold_records.append({'Fold': fold + 1, **report})
+        log.info('  OOF fold %d/%d | eligible=%s | purged=%s | falls=%s',
+                 fold + 1, n_folds, report['Eligible bins'], report['Purged bins'], report['Fall bins'])
         for path in held:
             sid = stream_id_from_path(experiment, path)
             all_scores[sid] = model.predict_proba(experiment.X_all[sid])[:, 1].astype(np.float32)
@@ -488,6 +500,12 @@ def training_oof_scores(experiment: ExperimentState, model_fit, n_folds=3):
 
 
 def fit_and_save_classical(experiment: ExperimentState, name, estimator_fit, tune_boundary=False):
+    """A classical model was calibrated on OOF scores, refitted on all training bins and saved.
+
+    The decoder (and optionally a boundary correction) was selected from the
+    out-of-fold predictions; the final classifier was then fitted on the full
+    training matrix and stored with its decoder in a ``.joblib`` bundle.
+    """
     path = experiment.MODEL_DIR / f'{name.lower()}_motion.joblib'
     if experiment.RUN_FULL_TRAINING:
         oof_scores, fold_table = training_oof_scores(experiment, estimator_fit)
@@ -514,6 +532,8 @@ def fit_and_save_classical(experiment: ExperimentState, name, estimator_fit, tun
             'bin_seconds': experiment.BIN_S,
             'model_name': name
         }, path)
+        record_file(path, 'MODEL')
+        # Decoder-search and fold records were always stored as audit files.
         grid.to_csv(experiment.REPORT_DIR / f'{name}_decoder_search.csv', index=False)
         fold_table.to_csv(experiment.REPORT_DIR / f'{name}_oof_folds.csv', index=False)
     else:
@@ -536,16 +556,19 @@ def fit_and_save_classical(experiment: ExperimentState, name, estimator_fit, tun
     experiment.CLASSICAL_CORRECTIONS[name] = correction
     experiment.CLASSICAL_CAL_REPORTS[name] = report
     experiment.CLASSICAL_CAL_GRIDS[name] = grid
-    print(name, '| Decoder:', selected, '| Boundary correction:', correction)
+    calibration_f1 = report['ranking_score']['f1_mean'] if report else None
+    log.info('%s | OOF calibration F1: %s | decoder: %s | boundary correction: %s',
+             name, fmt_metric(calibration_f1), selected, correction)
 
 
 def configure_overlap_purging(experiment: ExperimentState):
-    """Composition metadata were used to exclude overlapping source material during calibration."""
+    """Composition metadata were loaded so that overlapping source material could be excluded."""
     experiment.composition_by_sid = load_training_composition(experiment, experiment.COMPOSITION_CSV)
+    log.info('Composition loaded for %d training streams', len(experiment.composition_by_sid))
 
 
 def train_logistic_regression(experiment: ExperimentState):
-    """Logistic Regression was trained using the original baseline utility and calibrated independently."""
+    """Logistic Regression was trained and its event decoder was calibrated independently."""
     experiment.CLASSICAL_MODELS = {}
     experiment.CLASSICAL_DECODERS = {}
     experiment.CLASSICAL_CORRECTIONS = {}
@@ -559,44 +582,45 @@ def train_logistic_regression(experiment: ExperimentState):
         experiment.truth,
         experiment.BIN_S
     )
-    print('Full training matrix:', experiment.X_train.shape)
+    log.info('Full training matrix: %s', experiment.X_train.shape)
     fit_and_save_classical(experiment, 'LogisticRegression', partial(fit_tuned, experiment, 'LogisticRegression'))
-    logistic_regression_best_decoder = experiment.CLASSICAL_DECODERS['LogisticRegression']
 
 
 def train_gradient_boosting_stage(experiment: ExperimentState):
-    """Gradient Boosting was trained and assigned its own selected event decoder."""
+    """Gradient Boosting was trained with its own decoder and a boundary-correction search."""
     fit_and_save_classical(
         experiment,
         'GradientBoosting',
         partial(fit_tuned, experiment, 'GradientBoosting'),
         tune_boundary=True
     )
-    gradient_boosting_best_decoder = experiment.CLASSICAL_DECODERS['GradientBoosting']
     class_counts = pd.Series(experiment.y_train).value_counts().reindex([0, 1], fill_value=0)
     fig, ax = plt.subplots(figsize=(5, 3.5))
     ax.bar(['Non-fall', 'Fall'], class_counts.to_numpy())
     ax.set(xlabel='Class', ylabel='Valid 0.2-second bins', title='Training labels')
     save_chart(experiment, fig, 'training_class_distribution.png')
-    plt.close(fig)
 
 
 def train_random_forest_stage(experiment: ExperimentState):
-    """Train the third GridSearchCV-tuned classifier with the same OOF decoder protocol."""
+    """The Random Forest was trained with the same OOF decoder protocol."""
     fit_and_save_classical(experiment, 'RandomForest', partial(fit_tuned, experiment, 'RandomForest'))
 
 
 def compare_gradient_boosting_holdout(experiment: ExperimentState):
-    """Calibrate the original held-out Gradient Boosting decoder using train-only recordings.
-    The shared full-training classifier is kept fixed; only postprocessing differs.
+    """The original held-out Gradient Boosting decoder was calibrated on training-only recordings.
+
+    The shared full-training classifier was kept fixed; only the post-processing
+    (decoder) differed from the OOF-calibrated ``GradientBoosting`` variant.
     """
     if not bool(experiment.settings.get('compare_gradient_boosting_holdout', True)):
+        log.info('GradientBoostingHoldout comparison disabled in config.yaml')
         return
 
     name = 'GradientBoostingHoldout'
     config_path = experiment.MODEL_DIR / 'gradient_boosting_holdout_decoder.json'
 
     if experiment.RUN_FULL_TRAINING:
+        # Every fourth training stream (starting at train_02) was held out for calibration.
         calibration_paths = experiment.train_paths[2::4]
         calibration_ids = {stream_id_from_path(experiment, path) for path in calibration_paths}
         fit_paths = [path for path in experiment.train_paths if path not in calibration_paths]
@@ -626,23 +650,27 @@ def compare_gradient_boosting_holdout(experiment: ExperimentState):
         }
         config_path.write_text(json.dumps(payload, indent=2), encoding='utf-8')
         grid.to_csv(experiment.REPORT_DIR / 'GradientBoostingHoldout_decoder_search.csv', index=False)
-        print(f"  [CONFIG] {config_path.name} | folder: {config_path.parent.name}")
-        print(f"  {name} calibration F1: {payload['calibration_f1']:.4f}")
+        record_file(config_path, 'CONFIG')
+        log.info('%s | calibration streams: %s | calibration F1: %.4f | decoder: %s',
+                 name, payload['calibration_streams'], payload['calibration_f1'], decoder)
     else:
         payload = json.loads(config_path.read_text(encoding='utf-8'))
         if payload['feature_version'] != experiment.FEATURE_VERSION:
             raise ValueError('Gradient Boosting holdout decoder feature version mismatch')
         decoder = Decoder(**payload['decoder'])
 
-    # Both variants use identical fitted weights but independently chosen decoders.
+    # Both variants used identical fitted weights but independently chosen decoders.
     experiment.CLASSICAL_MODELS[name] = experiment.CLASSICAL_MODELS['GradientBoosting']
     experiment.CLASSICAL_DECODERS[name] = decoder
     experiment.CLASSICAL_CORRECTIONS[name] = BoundaryCorrection()
     experiment.MODEL_NAMES.append(name)
 
 
+# =========================================================================== #
+# Neural training set-up
+# =========================================================================== #
 def configure_neural_training(experiment: ExperimentState):
-    """Neural training and held-out calibration streams were selected without source overlap."""
+    """Neural fitting and held-out calibration streams were selected without source overlap."""
     experiment.NN_MODEL_NAMES = [
         'CNN_Small',
         'CNN_MultiScale',
@@ -653,7 +681,6 @@ def configure_neural_training(experiment: ExperimentState):
         'AlexNet1D'
     ]
     experiment.NN_CALIB_IDS = ['train_02', 'train_06', 'train_10']
-    experiment.NN_FIT_IDS = [sid for sid in experiment.TRAIN_IDS if sid not in experiment.NN_CALIB_IDS]
     experiment.NN_BIN_S = experiment.BIN_S
     experiment.NN_WINDOW_BINS = 31
     experiment.NN_INPUT_FEATURES = experiment.X_train.shape[1]
@@ -676,15 +703,19 @@ def configure_neural_training(experiment: ExperimentState):
     experiment.NN_REPORTS.mkdir(parents=True, exist_ok=True)
     if not set(experiment.NN_CALIB_IDS).issubset(experiment.TRAIN_IDS):
         raise ValueError('Neural calibration streams are missing from TRAIN')
-    print('Models:', experiment.NN_MODEL_NAMES, '| Held-out training streams:', experiment.NN_CALIB_IDS)
+    log.info('Neural models: %s', ', '.join(experiment.NN_MODEL_NAMES))
+    log.info('Held-out training (calibration) streams: %s', experiment.NN_CALIB_IDS)
+    log.info('Window: %d bins | max epochs: %d | patience: %d | batch: %d | lr: %g | weight decay: %g | samples/epoch: %d',
+             experiment.NN_WINDOW_BINS, experiment.NN_MAX_EPOCHS, experiment.NN_PATIENCE,
+             experiment.NN_BATCH_SIZE, experiment.NN_LEARNING_RATE, experiment.NN_WEIGHT_DECAY,
+             experiment.NN_SAMPLES_PER_EPOCH)
     NN_ALL_TRAIN_IDS = [stream_id_from_path(experiment, p) for p in experiment.train_paths]
     assert set(experiment.NN_CALIB_IDS).issubset(NN_ALL_TRAIN_IDS)
     experiment.NN_FIT_IDS = [sid for sid in NN_ALL_TRAIN_IDS if sid not in experiment.NN_CALIB_IDS]
+
+    # Source intervals of the calibration streams were collected for purging.
     NN_COMP_BY_STREAM = experiment.composition_by_sid
-    NN_HELD_SOURCES = defaultdict(list)
-    for sid in experiment.NN_CALIB_IDS:
-        for segment in NN_COMP_BY_STREAM[sid]:
-            NN_HELD_SOURCES[segment['path']].append((segment['source_t0'], segment['source_t1']))
+    NN_HELD_SOURCES = collect_held_sources(NN_COMP_BY_STREAM, experiment.NN_CALIB_IDS)
     experiment.NN_TRAIN_ALLOWED = {}
     experiment.NN_LABELS = {}
     NN_SELECTION_ROWS = []
@@ -701,7 +732,7 @@ def configure_neural_training(experiment: ExperimentState):
         mask = allowed.copy()
         dropped = 0
         if sid in experiment.NN_FIT_IDS and NN_PURGE_OVERLAP:
-            source_ok, overlaps = purge_shared_intervals(
+            source_ok, _ = purge_shared_intervals(
                 experiment,
                 sid,
                 len(features),
@@ -728,9 +759,12 @@ def configure_neural_training(experiment: ExperimentState):
             'Purged by reuse': dropped
         })
     NN_SELECTION_TABLE = pd.DataFrame(NN_SELECTION_ROWS)
-    save_table(experiment, NN_SELECTION_TABLE, "neural_training_selection.csv")
+    save_table(experiment, NN_SELECTION_TABLE, "neural_training_selection.csv",
+               title='Neural training-bin selection after source purging', log_contents=True)
     if NN_SELECTION_TABLE.query("Use == 'fit'")['Positive retained'].sum() < 20:
         raise ValueError('Too few fall samples remain after purging')
+
+    # Standardisation statistics were estimated from the retained fitting bins only.
     NN_FIT_ROWS = np.concatenate([experiment.X_all[sid][experiment.NN_TRAIN_ALLOWED[sid]] for sid in experiment.NN_FIT_IDS], axis=0)
     experiment.NN_MEAN = NN_FIT_ROWS.astype(np.float64).mean(axis=0).astype(np.float32)
     experiment.NN_STD = np.maximum(NN_FIT_ROWS.astype(np.float64).std(axis=0), 0.0001).astype(np.float32)
@@ -738,13 +772,11 @@ def configure_neural_training(experiment: ExperimentState):
 
 
 def prepare_neural_datasets(experiment: ExperimentState):
-    """Neural inputs were normalised and sampled in temporal windows with centre-bin labels."""
+    """Neural inputs were normalised and sampled as temporal windows with centre-bin labels."""
     experiment.NN_NORMALIZED = {sid: normalise_features(experiment, features) for sid, features in experiment.X_all.items()}
-    print('Fitting streams:', experiment.NN_FIT_IDS)
-    print('Calibration streams:', experiment.NN_CALIB_IDS)
-    print('Input features:', len(experiment.NN_MEAN))
-    print('Normalised streams:', len(experiment.NN_NORMALIZED))
-    print('Feature standardisation completed.')
+    log.info('Fitting streams: %s', experiment.NN_FIT_IDS)
+    log.info('Calibration streams: %s', experiment.NN_CALIB_IDS)
+    log.info('Input features: %d | normalised streams: %d', len(experiment.NN_MEAN), len(experiment.NN_NORMALIZED))
     experiment.nn_fit_dataset = CenterWindowDataset(
         ids=experiment.NN_FIT_IDS,
         normalized=experiment.NN_NORMALIZED,
@@ -771,15 +803,14 @@ def prepare_neural_datasets(experiment: ExperimentState):
     )
     fit_pos = int(experiment.nn_fit_dataset.y.sum())
     fit_neg = len(experiment.nn_fit_dataset) - fit_pos
-    print(f'Training centres: {len(experiment.nn_fit_dataset):,}')
-    print(f'Fall centres: {fit_pos:,}')
-    print(f'Non-fall centres: {fit_neg:,}')
-    print(f'Calibration centres: {len(nn_calib_dataset):,}')
+    log.info('Training centres: %s | fall: %s | non-fall: %s | calibration centres: %s',
+             f'{len(experiment.nn_fit_dataset):,}', f'{fit_pos:,}', f'{fit_neg:,}', f'{len(nn_calib_dataset):,}')
     assert fit_pos > 0 and fit_neg > 0
     assert not set(experiment.NN_FIT_IDS) & set(experiment.NN_CALIB_IDS)
     example_x, example_y = experiment.nn_fit_dataset[0]
-    print('Input shape:', tuple(example_x.shape))
-    print('Target:', example_y.item())
+    log.info('Input window shape: %s | example target: %s', tuple(example_x.shape), example_y.item())
+
+    # Early-stopping set: all calibration falls plus a seeded sample of non-falls.
     rng = np.random.default_rng(experiment.NN_SEED)
     calib_pos = np.flatnonzero(nn_calib_dataset.y == 1)
     calib_neg = np.flatnonzero(nn_calib_dataset.y == 0)
@@ -793,27 +824,52 @@ def prepare_neural_datasets(experiment: ExperimentState):
         num_workers=0,
         pin_memory=experiment.NN_DEVICE.type == 'cuda'
     )
-    print('Early-stopping samples:', len(calib_idx))
-    print('Calibration fall samples:', len(calib_pos))
-    print('Selected non-fall samples:', len(chosen_neg))
+    log.info('Early-stopping samples: %d | calibration falls: %d | selected non-falls: %d',
+             len(calib_idx), len(calib_pos), len(chosen_neg))
+
+    # Positive windows were drawn more often (weight clipped to [3, 12]).
     positive_draw_weight = np.clip(np.sqrt(fit_neg / fit_pos), 3.0, 12.0)
     weights = np.where(experiment.nn_fit_dataset.y == 1, positive_draw_weight, 1.0).astype(np.float64)
     experiment.weight_tensor = torch.tensor(weights, dtype=torch.double)
+    log.info('Positive draw weight: %.3f', positive_draw_weight)
+
+
+def inspect_neural_architectures(experiment: ExperimentState):
+    """The CNN, TCN, recurrent and image-inspired architectures were validated against the input shape."""
+    experiment.NN_FACTORIES = NN_ARCHITECTURES
+    NN_ARCH_ROWS = []
+    for name in experiment.NN_MODEL_NAMES:
+        model = experiment.NN_FACTORIES[name](channels=experiment.NN_INPUT_FEATURES)
+        model.eval()
+        with torch.no_grad():
+            example = torch.zeros(2, experiment.NN_INPUT_FEATURES, experiment.NN_WINDOW_BINS)
+            logits = model(example)
+        assert logits.shape == (2,), f'{name}: Invalid output {logits.shape}'
+        NN_ARCH_ROWS.append({
+            'Model': name,
+            'Parameters': sum((p.numel() for p in model.parameters() if p.requires_grad)),
+            'Input': f'(N, {experiment.NN_INPUT_FEATURES}, {experiment.NN_WINDOW_BINS})',
+            'Output': str(tuple(logits.shape))
+        })
+    NN_ARCH_TABLE = pd.DataFrame(NN_ARCH_ROWS)
+    save_table(experiment, NN_ARCH_TABLE, "neural_architecture_summary.csv",
+               title='Neural architecture summary', log_contents=True)
+    experiment.NN_TRAINED = {}
 
 
 def fit_neural_models(experiment: ExperimentState):
-    """Seven neural architectures were fitted or restored from compatible saved checkpoints."""
+    """Seven neural architectures were fitted (or restored from compatible saved checkpoints)."""
     experiment.NN_LEARNING_CURVES = {}
-    NN_TRAIN_INFO = {}
-    for name in experiment.NN_MODEL_NAMES:
+    for position, name in enumerate(experiment.NN_MODEL_NAMES, start=1):
         checkpoint_path = experiment.NN_SAVED_MODELS_DIR / f'{name}_model.pt'
         if experiment.REUSE_SAVED_NEURAL_CHECKPOINTS and (not checkpoint_path.exists()):
             raise FileNotFoundError(f'Missing neural checkpoint: {checkpoint_path}')
         if experiment.REUSE_SAVED_NEURAL_CHECKPOINTS and checkpoint_path.exists():
-            print(f'\nRestoring {name}')
-            model, curve, info = load_neural_checkpoint(experiment, name)
+            log.info('Restoring %s from checkpoint', name)
+            model, curve, _ = load_neural_checkpoint(experiment, name)
         else:
-            print(f"\n{'=' * 20} TRAIN {name} {'=' * 20}")
+            log.info('[%d/%d] Training %s', position, len(experiment.NN_MODEL_NAMES), name)
+            # Every architecture started from the same seed.
             torch.manual_seed(experiment.NN_SEED)
             if torch.cuda.is_available():
                 torch.cuda.manual_seed_all(experiment.NN_SEED)
@@ -821,12 +877,14 @@ def fit_neural_models(experiment: ExperimentState):
             save_neural_checkpoint(experiment, name, model, curve, info)
         experiment.NN_TRAINED[name] = model
         experiment.NN_LEARNING_CURVES[name] = curve
-        NN_TRAIN_INFO[name] = info
-    print('\nModels ready:', list(experiment.NN_TRAINED))
+    log.info('Neural models ready: %s', ', '.join(experiment.NN_TRAINED))
 
 
+# =========================================================================== #
+# Event decoding
+# =========================================================================== #
 def find_fall_intervals(experiment: ExperimentState, mask: np.ndarray, max_gap_bins: int):
-    """Find consecutive fall detections and merge short gaps."""
+    """Consecutive fall detections were grouped and short gaps were merged."""
     indices = np.flatnonzero(mask)
     if len(indices) == 0:
         return []
@@ -851,7 +909,12 @@ def decode_falls(
     config: Decoder=Decoder(),
     bin_s: float=0.2
 ) -> list[dict]:
-    """Convert fall probabilities into temporal fall events."""
+    """Fall probabilities were converted into temporal fall events.
+
+    Probabilities were smoothed (moving average of ``smooth_bins``),
+    thresholded, gap-merged and filtered by minimum duration; the event score
+    was the peak smoothed probability inside the interval.
+    """
     probabilities = np.asarray(probabilities, dtype=np.float64)
     if probabilities.ndim != 1:
         raise ValueError('Expected a one-dimensional probability array')
@@ -892,6 +955,7 @@ def decode_falls(
 
 
 def decoder_rank(experiment: ExperimentState, report):
+    """A decoder was ranked by F1, then median start error, then false alarms per hour."""
     score = report['ranking_score']
 
     def finite(value, fallback):
@@ -911,6 +975,7 @@ def decode_streams(
     correction=None,
     bin_s=None
 ):
+    """Every stream was decoded with one decoder (and an optional boundary correction)."""
     if bin_s is None:
         bin_s = experiment.BIN_S
     events = []
@@ -936,6 +1001,7 @@ def decode_streams(
 
 
 def select_decoder(experiment: ExperimentState, score_by_stream, stream_durations_map, reference_events, bin_s=None):
+    """The best decoder of the candidate grid was selected with the official evaluator."""
     if bin_s is None:
         bin_s = experiment.BIN_S
     chosen, chosen_report, best_key = (None, None, (-np.inf, -np.inf, -np.inf))
@@ -964,6 +1030,7 @@ def select_decoder(experiment: ExperimentState, score_by_stream, stream_duration
 
 
 def apply_boundary_correction(experiment: ExperimentState, predictions, duration_s, correction, bin_s=None):
+    """Decoded event boundaries were shifted by the calibrated start/end offsets."""
     if bin_s is None:
         bin_s = experiment.BIN_S
     corrected = []
@@ -977,7 +1044,7 @@ def apply_boundary_correction(experiment: ExperimentState, predictions, duration
                 **event,
                 't_start': round(start, 3),
                 't_end': round(end, 3),
-                # Preserve the alarm timestamp. Boundary adjustment changes
+                # The alarm timestamp was preserved: boundary adjustment changed
                 # localisation only, never when an alarm was raised.
             })
     return corrected
@@ -990,6 +1057,13 @@ def select_boundary_correction(
     calibration_durations,
     reference_events
 ):
+    """A conservative start/end boundary correction was estimated and accepted only if it helped.
+
+    The proposal was 0.75 x the median matched boundary error (clipped to
+    +/- 0.4 s, at least 8 matches). It was accepted when F1 rose by >= 0.005,
+    or when F1 was unchanged and the median onset error fell by >= 0.02 s
+    without additional false alarms.
+    """
     raw = decode_streams(experiment, calibration_scores, decoder, calibration_durations)
     errors = {'start': [], 'end': []}
     for sid in calibration_scores:
@@ -1019,14 +1093,14 @@ def select_boundary_correction(
     if not np.isfinite([baseline_f1, adjusted_f1]).all():
         return BoundaryCorrection()
 
-    # Never trade detection F1 away for a nicer localisation statistic.
+    # Detection F1 was never traded away for a nicer localisation statistic.
     if adjusted_f1 < baseline_f1 - 1e-10:
         return BoundaryCorrection()
     if adjusted_f1 >= baseline_f1 + 0.005:
         return proposed
 
-    # If event F1 is unchanged, require a measurable improvement in onset
-    # localisation without materially worsening the false-alarm rate.
+    # With unchanged event F1, a measurable onset-localisation gain was
+    # required without materially worsening the false-alarm rate.
     old_error = baseline.get('start_error_median_abs')
     new_error = adjusted.get('start_error_median_abs')
     old_fa = baseline.get('false_alarms_per_hour')
@@ -1039,29 +1113,41 @@ def select_boundary_correction(
     return BoundaryCorrection()
 
 
-def configure_event_decoding(experiment: ExperimentState):
-    """The event decoder candidate grid and boundary-correction settings were configured."""
-    THRESHOLDS = (0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9)
-    MINIMUM_DURATIONS = (0.2, 0.4, 0.6, 0.8)
-    MERGE_GAPS = (0.0, 0.2, 0.4, 0.6)
-    SMOOTHING_WINDOWS = (1, 3, 5, 7)
-    experiment.DECODER_CANDIDATES = [Decoder(*config) for config in product(
-        THRESHOLDS,
-        MINIMUM_DURATIONS,
-        MERGE_GAPS,
-        SMOOTHING_WINDOWS
+DECODER_THRESHOLDS = (0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9)
+DECODER_MINIMUM_DURATIONS = (0.2, 0.4, 0.6, 0.8)
+DECODER_MERGE_GAPS = (0.0, 0.2, 0.4, 0.6)
+DECODER_SMOOTHING_WINDOWS = (1, 3, 5, 7)
+
+
+def build_decoder_grid(smoothing_windows=DECODER_SMOOTHING_WINDOWS):
+    """The decoder candidate grid was built (thresholds x min durations x merge gaps x smoothing)."""
+    return [Decoder(*config) for config in product(
+        DECODER_THRESHOLDS,
+        DECODER_MINIMUM_DURATIONS,
+        DECODER_MERGE_GAPS,
+        smoothing_windows
     )]
 
 
+def configure_event_decoding(experiment: ExperimentState):
+    """The event-decoder candidate grid (13 x 4 x 4 x 4 = 832 settings) was configured."""
+    experiment.DECODER_CANDIDATES = build_decoder_grid()
+    log.info('Decoder candidates: %d (thresholds=%d, min durations=%d, merge gaps=%d, smoothing=%d)',
+             len(experiment.DECODER_CANDIDATES), len(DECODER_THRESHOLDS), len(DECODER_MINIMUM_DURATIONS),
+             len(DECODER_MERGE_GAPS), len(DECODER_SMOOTHING_WINDOWS))
+
+
+# =========================================================================== #
+# Neural decoder calibration and fusion
+# =========================================================================== #
 def calibrate_neural_decoders(experiment: ExperimentState):
-    """Calibrate neural decoders and boundary corrections using TRAIN data."""
+    """Neural decoders and boundary corrections were calibrated on held-out TRAIN streams."""
 
     experiment.NN_CAL_PROBS = {}
     experiment.NN_SELECTED_DECODERS = {}
     experiment.NN_SELECTED_CORRECTIONS = {}
 
     NN_CAL_REPORTS = {}
-    NN_DECODER_GRIDS = {}
 
     calibration_durations = {
         sid: experiment.durations[sid]
@@ -1083,7 +1169,7 @@ def calibrate_neural_decoders(experiment: ExperimentState):
             for sid in experiment.NN_CALIB_IDS
         }
 
-        # 1. Select decoder parameters
+        # 1. The decoder parameters were selected.
         decoder, report, grid = select_decoder(
             experiment,
             scores,
@@ -1091,7 +1177,7 @@ def calibrate_neural_decoders(experiment: ExperimentState):
             calibration_truth
         )
 
-        # 2. Select start/end boundary correction
+        # 2. The start/end boundary correction was selected.
         correction = select_boundary_correction(
             experiment,
             scores,
@@ -1100,7 +1186,7 @@ def calibrate_neural_decoders(experiment: ExperimentState):
             calibration_truth
         )
 
-        # 3. Store the selected parameters
+        # 3. The selected parameters were stored.
         experiment.NN_CAL_PROBS[name] = scores
         experiment.NN_SELECTED_DECODERS[name] = decoder
         experiment.NN_SELECTED_CORRECTIONS[name] = correction
@@ -1112,30 +1198,29 @@ def calibrate_neural_decoders(experiment: ExperimentState):
             calibration_truth, corrected_events, calibration_durations
         )
         NN_CAL_REPORTS[name] = final_report
-        NN_DECODER_GRIDS[name] = grid
 
         grid.to_csv(
             experiment.NN_REPORTS / f"{name}_decoder_search.csv",
             index=False
         )
 
-        print(
-            f"{name:16} "
-            f"F1={final_report['ranking_score']['f1_mean']:.4f} | "
-            f"Decoder={decoder} | "
-            f"Correction={correction}"
+        log.info(
+            "%-16s calibration F1=%s | decoder=%s | correction=%s",
+            name, fmt_metric(final_report['ranking_score']['f1_mean']), decoder, correction
         )
 
     experiment.NN_CAL_REPORTS = NN_CAL_REPORTS
 
 
-
-
-
 def calibrate_fusion(experiment: ExperimentState):
-    """Fusion weights and event-decoder parameters were selected from disjoint calibration recordings."""
+    """Fusion weights and the fusion decoder were selected on two disjoint calibration recordings.
 
-    # Rank neural networks using their event-level calibration F1.
+    The three neural models with the best calibration F1 were fused. Weights
+    were chosen on ``train_06`` with a fixed decoder; the decoder was then
+    selected on ``train_10``.
+    """
+
+    # Neural networks were ranked by their event-level calibration F1.
     ranked_models = sorted(
         experiment.NN_MODEL_NAMES,
         key=lambda name: (
@@ -1151,6 +1236,7 @@ def calibrate_fusion(experiment: ExperimentState):
 
     FUSION_WEIGHT_IDS = ('train_06',)
     FUSION_DECODER_IDS = ('train_10',)
+    # Weight vectors were applied positionally to the three ranked members.
     FUSION_WEIGHT_LIBRARY = {
         'equal': (1 / 3, 1 / 3, 1 / 3),
         'cnn_focused': (0.6, 0.2, 0.2),
@@ -1188,7 +1274,7 @@ def calibrate_fusion(experiment: ExperimentState):
         {name: {sid: experiment.NN_CAL_PROBS[name][sid] for sid in FUSION_DECODER_IDS} for name in experiment.FUSION_MEMBERS},
         experiment.FUSION_WEIGHTS
     )
-    experiment.FUSION_DECODER, FUSION_CAL_REPORT, FUSION_DECODER_GRID = select_decoder(
+    experiment.FUSION_DECODER, _, FUSION_DECODER_GRID = select_decoder(
         experiment,
         fusion_decoder_scores,
         {sid: experiment.durations[sid] for sid in FUSION_DECODER_IDS},
@@ -1196,19 +1282,15 @@ def calibrate_fusion(experiment: ExperimentState):
     )
     FUSION_WEIGHT_RESULTS.to_csv(experiment.REPORT_DIR / 'fusion_weights.csv', index=False)
     FUSION_DECODER_GRID.to_csv(experiment.REPORT_DIR / 'fusion_decoder_search.csv', index=False)
-    print(
-        'Fusion:',
-        FUSION_WEIGHT_LABEL,
-        '| Weights:',
-        experiment.FUSION_WEIGHTS,
-        '| Decoder:',
-        experiment.FUSION_DECODER
-    )
-    save_table(experiment, FUSION_WEIGHT_RESULTS, "fusion_weight_comparison.csv")
+    log.info('Fusion members: %s', ', '.join(experiment.FUSION_MEMBERS))
+    log.info('Fusion weights: %s %s | decoder: %s',
+             FUSION_WEIGHT_LABEL, tuple(round(w, 4) for w in experiment.FUSION_WEIGHTS), experiment.FUSION_DECODER)
+    save_table(experiment, FUSION_WEIGHT_RESULTS, "fusion_weight_comparison.csv",
+               title='Fusion weight comparison (train_06)', log_contents=True, float_digits=4)
 
 
 def save_selected_configuration(experiment: ExperimentState):
-    """Frozen decoder and fusion settings were saved with the trained checkpoints."""
+    """Frozen decoder and fusion settings were saved alongside the trained checkpoints."""
     manifest = {
         'feature_version': experiment.FEATURE_VERSION,
         'bin_seconds': experiment.BIN_S,
@@ -1225,40 +1307,21 @@ def save_selected_configuration(experiment: ExperimentState):
     }
     path = experiment.MODEL_DIR / 'selected_decoders.json'
     path.write_text(json.dumps(manifest, indent=2), encoding='utf-8')
-    print(f'  [CONFIG] {path.name} | folder: {path.parent.name}')
+    record_file(path, 'CONFIG')
 
 
-def load_selected_configuration(experiment: ExperimentState):
-    """Trained decoders and fusion parameters were restored without recalibration."""
-    path = experiment.MODEL_DIR / 'selected_decoders.json'
-    if not path.is_file():
-        raise FileNotFoundError(f'Missing decoder selection file: {path}. Run training first.')
-    manifest = json.loads(path.read_text(encoding='utf-8'))
-    if manifest['feature_version'] != experiment.FEATURE_VERSION or not np.isclose(manifest['bin_seconds'], experiment.BIN_S):
-        raise ValueError('Decoder configuration does not match the current features')
-    experiment.NN_SELECTED_DECODERS = {name: Decoder(**value) for name, value in manifest['neural_decoders'].items()}
-    if set(experiment.NN_SELECTED_DECODERS) != set(experiment.NN_MODEL_NAMES):
-        raise ValueError('Incomplete neural decoder configuration')
-    experiment.FUSION_NAME = manifest['fusion_name']
-    experiment.FUSION_MEMBERS = tuple(manifest['fusion_members'])
-    experiment.FUSION_WEIGHTS = tuple(manifest['fusion_weights'])
-    experiment.FUSION_DECODER = Decoder(**manifest['fusion_decoder'])
-    experiment.NN_SELECTED_CORRECTIONS = {
-        name: BoundaryCorrection(**values)
-        for name, values in
-        manifest.get("neural_boundary_corrections", {}).items()
-    }
-
-
+# =========================================================================== #
+# Neural training and inference
+# =========================================================================== #
 def normalise_features(experiment: ExperimentState, X):
-    """Standardise and clip 56 radar features."""
+    """The 56 radar features were standardised with fit-stream statistics and clipped to +/-8."""
     X = np.asarray(X, dtype=np.float32)
     normalised = np.clip((X - experiment.NN_MEAN) / experiment.NN_STD, -8, 8)
     return np.ascontiguousarray(normalised, dtype=np.float32)
 
 
 def early_calibration_ap(experiment: ExperimentState, model, loader):
-    """Calculate average precision on held-out TRAIN calibration windows."""
+    """Average precision was calculated on the held-out TRAIN calibration windows."""
     model.eval()
     y_true, y_prob = ([], [])
     with torch.inference_mode():
@@ -1272,23 +1335,9 @@ def early_calibration_ap(experiment: ExperimentState, model, loader):
     return float(average_precision_score(y_true, y_prob))
 
 
-def early_calibration_f1(experiment: ExperimentState, model, loader):
-    """Bin-level F1 on held-out TRAIN calibration windows (fixed threshold 0.5)."""
-    model.eval()
-    y_true, predictions = [], []
-    with torch.inference_mode():
-        for xb, yb in loader:
-            p = torch.sigmoid(model(xb.to(experiment.NN_DEVICE))).cpu().numpy()
-            predictions.extend((p.reshape(-1) >= 0.5).astype(int).tolist())
-            y_true.extend(yb.cpu().numpy().astype(int).tolist())
-    if len(set(y_true)) < 2:
-        return float('nan')
-    return float(f1_score(y_true, predictions, zero_division=0))
-
-
 @torch.inference_mode()
 def predict_continuous(experiment: ExperimentState, model, normalized_X, batch_size=None):
-    """Predict fall probability for every 0.2-second bin."""
+    """A fall probability was predicted for every 0.2-second bin using centred sliding windows."""
     if batch_size is None:
         batch_size = experiment.NN_INFERENCE_BATCH
     model.eval()
@@ -1310,8 +1359,12 @@ def predict_continuous(experiment: ExperimentState, model, normalized_X, batch_s
 
 
 def train_neural_model(experiment: ExperimentState, name):
-    """Train a neural network with weighted sampling and early stopping."""
-    from stage4_tuning import configure_neural_architecture
+    """A neural network was trained with weighted sampling and AP-based early stopping.
+
+    Model-tuning overrides (optimizer, depth variant, learning rate ...) were read
+    with ``getattr`` defaults, so the original settings applied when absent.
+    """
+    from .model_tuning import configure_neural_architecture
     model = configure_neural_architecture(
         experiment.NN_FACTORIES[name](channels=experiment.NN_INPUT_FEATURES,
             depth_variant=int(getattr(experiment, "NN_TUNED_DEPTH_VARIANT", 0))),
@@ -1319,14 +1372,9 @@ def train_neural_model(experiment: ExperimentState, name):
         kernel_size=getattr(experiment, 'NN_TUNED_KERNEL_SIZE', None),
         activation=getattr(experiment, 'NN_TUNED_ACTIVATION', None),
     ).to(experiment.NN_DEVICE)
-    optimizer_cls = {'Adam': torch.optim.Adam, 'AdamW': torch.optim.AdamW,
-                     'SGD': torch.optim.SGD, 'RMSprop': torch.optim.RMSprop,
-                     'NAdam': torch.optim.NAdam}[
-        getattr(experiment, 'NN_TUNED_OPTIMIZER', 'AdamW')]
     optimizer_name = getattr(experiment, 'NN_TUNED_OPTIMIZER', 'AdamW')
-    extra = {'momentum': getattr(experiment, 'NN_TUNED_MOMENTUM', 0.9)} if optimizer_name in ('SGD','RMSprop') else {}
-    optimizer = optimizer_cls(model.parameters(), lr=experiment.NN_LEARNING_RATE,
-                              weight_decay=experiment.NN_WEIGHT_DECAY, **extra)
+    optimizer = build_optimizer(optimizer_name, model.parameters(), experiment.NN_LEARNING_RATE,
+                                experiment.NN_WEIGHT_DECAY, getattr(experiment, 'NN_TUNED_MOMENTUM', 0.9))
     pos_weight = getattr(experiment, 'NN_TUNED_POSITIVE_WEIGHT', 1.0)
     if pos_weight == 'balanced':
         pos_weight = min(20., max(1., float((experiment.weight_tensor.numel() -
@@ -1344,10 +1392,12 @@ def train_neural_model(experiment: ExperimentState, name):
         num_workers=0,
         pin_memory=experiment.NN_DEVICE.type == 'cuda'
     )
-    # Use Average Precision for neural checkpoint selection and early stopping.
-    # This preserves the original training objective across all architectures.
-    checkpoint_metric = 'AP'
-    best_f1 = -1.0
+    log.info('%s | optimizer=%s | lr=%g | weight decay=%g | depth variant=%d',
+             name, optimizer_name, experiment.NN_LEARNING_RATE, experiment.NN_WEIGHT_DECAY,
+             int(getattr(experiment, "NN_TUNED_DEPTH_VARIANT", 0)))
+    # Average Precision (AP) on the held-out calibration windows was used for
+    # checkpoint selection and early stopping of every architecture.
+    best_ap = -1.0
     best_state = None
     best_epoch = 0
     stale = 0
@@ -1369,43 +1419,46 @@ def train_neural_model(experiment: ExperimentState, name):
             running_loss += loss.item() * len(yb)
             total_samples += len(yb)
         train_loss = running_loss / max(total_samples, 1)
-        calibration_f1 = (early_calibration_ap(experiment, model, experiment.calib_early_loader)
-                          if checkpoint_metric == 'AP'
-                          else early_calibration_f1(experiment, model, experiment.calib_early_loader))
+        calibration_ap = early_calibration_ap(experiment, model, experiment.calib_early_loader)
         records.append({
             'epoch': epoch,
             'train_bce': train_loss,
-            ('calibration_AP' if checkpoint_metric == 'AP' else 'calibration_F1'): calibration_f1,
+            'calibration_AP': calibration_ap,
             'seconds': time.perf_counter() - started
         })
-        print(f"{name:<15} Epoch {epoch:02d}/{experiment.NN_MAX_EPOCHS} | BCE={train_loss:.4f} | Calibration {checkpoint_metric}={calibration_f1:.4f} | {records[-1]['seconds']:.1f}s", flush=True)
-        if np.isfinite(calibration_f1) and calibration_f1 > best_f1 + 0.0001:
-            best_f1 = calibration_f1
+        improved = np.isfinite(calibration_ap) and calibration_ap > best_ap + 0.0001
+        log.info("%-15s epoch %02d/%d | BCE=%.4f | calibration AP=%s | %.1fs%s",
+                 name, epoch, experiment.NN_MAX_EPOCHS, train_loss,
+                 fmt_metric(calibration_ap), records[-1]['seconds'], '  *best*' if improved else '')
+        if improved:
+            best_ap = calibration_ap
             best_epoch = epoch
             stale = 0
             best_state = {key: value.detach().cpu().clone() for key, value in model.state_dict().items()}
         else:
             stale += 1
             if stale >= experiment.NN_PATIENCE:
-                print(f'Early stopping: calibration {checkpoint_metric} stopped improving.')
+                log.info('%s | early stopping: calibration AP stopped improving (patience %d).',
+                         name, experiment.NN_PATIENCE)
                 break
     if best_state is None:
         raise RuntimeError(f'{name} did not produce a valid checkpoint')
     model.load_state_dict(best_state)
     model.eval()
-    info = {'best_epoch': best_epoch, f'best_calibration_{checkpoint_metric}': best_f1,
-            'checkpoint_metric': checkpoint_metric}
+    log.info('%s | best epoch %d | calibration AP=%.4f', name, best_epoch, best_ap)
+    info = {'best_epoch': best_epoch, 'best_calibration_AP': best_ap,
+            'checkpoint_metric': 'AP'}
     return (model, pd.DataFrame(records), info)
 
 
 def save_neural_checkpoint(experiment: ExperimentState, name, model, curve, info):
-    """Save model weights, training configuration and normalisation."""
+    """Model weights, training configuration and normalisation statistics were saved."""
     path = experiment.NN_SAVED_MODELS_DIR / f'{name}_model.pt'
     if path.is_file():
         backup = path.with_name(f'{path.stem}_previous{path.suffix}')
         if not backup.exists():
             shutil.copy2(path, backup)
-            print(f'  [BACKUP] {backup.name} | folder: {backup.parent.name}')
+            record_file(backup, 'BACKUP')
     torch.save({
         'model_name': name,
         'state_dict': model.state_dict(),
@@ -1419,11 +1472,11 @@ def save_neural_checkpoint(experiment: ExperimentState, name, model, curve, info
         'training_info': info
     }, path)
     curve.to_csv(experiment.NN_SAVED_MODELS_DIR / f'{name}_learning_curve.csv', index=False)
-    print(f'  [MODEL] {path.name} | folder: {path.parent.name}')
+    record_file(path, 'MODEL')
 
 
 def load_neural_checkpoint(experiment: ExperimentState, name):
-    """Restore a previously trained neural network."""
+    """A previously trained neural network was restored after compatibility checks."""
     path = experiment.NN_SAVED_MODELS_DIR / f'{name}_model.pt'
     checkpoint = torch.load(path, map_location='cpu', weights_only=True)
     if checkpoint['model_name'] != name:
@@ -1442,7 +1495,7 @@ def load_neural_checkpoint(experiment: ExperimentState, name):
         raise ValueError(f'{name}: normalisation mean mismatch')
     if not np.allclose(checkpoint['feature_std'].cpu().numpy(), experiment.NN_STD):
         raise ValueError(f'{name}: normalisation std mismatch')
-    from stage4_tuning import configure_neural_architecture
+    from .model_tuning import configure_neural_architecture
     options = checkpoint.get('training_info', {}).get('tuned_hyperparameters', {})
     model = configure_neural_architecture(
         experiment.NN_FACTORIES[name](channels=experiment.NN_INPUT_FEATURES,
@@ -1458,7 +1511,11 @@ def load_neural_checkpoint(experiment: ExperimentState, name):
     return (model, curve, checkpoint.get('training_info', {}))
 
 
+# =========================================================================== #
+# Unified scoring interface (classical, neural and fusion)
+# =========================================================================== #
 def blend_probabilities(experiment: ExperimentState, prob_dict, weights, members=None):
+    """Member probabilities were combined as a weighted average (weights summing to one)."""
     if members is None:
         members = experiment.FUSION_MEMBERS
     if set(members) - set(prob_dict):
@@ -1484,6 +1541,7 @@ def blend_probabilities(experiment: ExperimentState, prob_dict, weights, members
 
 
 def model_scores(experiment: ExperimentState, name, features_by_stream, normalized_by_stream):
+    """Per-bin fall probabilities were produced by any classical, neural or fusion model."""
     if name in experiment.CLASSICAL_MODELS:
         return {sid: experiment.CLASSICAL_MODELS[name].predict_proba(features)[:, 1].astype(np.float32) for sid, features in features_by_stream.items()}
     if name in experiment.NN_TRAINED:
@@ -1504,6 +1562,7 @@ def model_scores(experiment: ExperimentState, name, features_by_stream, normaliz
 
 
 def model_decoder(experiment: ExperimentState, name):
+    """The frozen decoder and boundary correction of a model were returned."""
     if name in experiment.CLASSICAL_MODELS:
         return (experiment.CLASSICAL_DECODERS[name], experiment.CLASSICAL_CORRECTIONS[name])
     if name in experiment.NN_SELECTED_DECODERS:
@@ -1516,33 +1575,3 @@ def model_decoder(experiment: ExperimentState, name):
     if name == experiment.FUSION_NAME:
         return (experiment.FUSION_DECODER, None)
     raise KeyError(name)
-
-
-def inspect_neural_architectures(experiment: ExperimentState):
-    """The CNN, TCN, recurrent and image-inspired architectures were validated against the input shape."""
-    experiment.NN_FACTORIES = {
-        'CNN_Small': CNN_Small,
-        'CNN_MultiScale': CNN_MultiScale,
-        'TCN': TCN,
-        'BiLSTM': BiLSTM,
-        'ResNet1D': ResNet1D,
-        'VGG1D': VGG1D,
-        'AlexNet1D': AlexNet1D
-    }
-    NN_ARCH_ROWS = []
-    for name in experiment.NN_MODEL_NAMES:
-        model = experiment.NN_FACTORIES[name](channels=experiment.NN_INPUT_FEATURES)
-        model.eval()
-        with torch.no_grad():
-            example = torch.zeros(2, experiment.NN_INPUT_FEATURES, experiment.NN_WINDOW_BINS)
-            logits = model(example)
-        assert logits.shape == (2,), f'{name}: Invalid output {logits.shape}'
-        NN_ARCH_ROWS.append({
-            'Model': name,
-            'Parameters': sum((p.numel() for p in model.parameters() if p.requires_grad)),
-            'Input': f'(N, {experiment.NN_INPUT_FEATURES}, {experiment.NN_WINDOW_BINS})',
-            'Output': str(tuple(logits.shape))
-        })
-    NN_ARCH_TABLE = pd.DataFrame(NN_ARCH_ROWS)
-    save_table(experiment, NN_ARCH_TABLE, "neural_architecture_summary.csv")
-    experiment.NN_TRAINED = {}

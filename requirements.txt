@@ -9,3 +9,4 @@ torch>=2.2,<3
 ipython>=8,<11
 PyYAML>=6,<7
 pytest>=8,<10
+ipykernel>=6,<8

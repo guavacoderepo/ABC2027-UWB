@@ -1,38 +1,42 @@
-"""Validation, prediction exports, scientific plots, and inference benchmarking.
-Saved classifiers and selected decoders are reused throughout evaluation."""
-from __future__ import annotations
-from experiment_state import ExperimentState
+"""Stages 4-6 evaluation: validation scoring, submission exports, plots and inference benchmarking.
 
-from IPython.display import display
-from pathlib import Path
-from scipy.ndimage import uniform_filter1d
+All models were evaluated *frozen*: the classifiers, decoders and fusion
+weights selected on training recordings were reused unchanged on the held-out
+validation streams and on the unlabelled test streams. Test labels were never
+read; test CSVs were checked only with the official ABC2027 format validator.
+"""
+from __future__ import annotations
+
 import csv
-import h5py
 import json
-import matplotlib
-matplotlib.use("Agg")
+import time
+from pathlib import Path
+
+import h5py
 import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import time
 import torch
+from scipy.ndimage import uniform_filter1d
 
-from data_processing import (
-    extract_features,
-    save_chart,
-    save_table,
-)
-
-from modeling import (
-    blend_probabilities,
+from .data_processing import extract_features
+from .experiment_state import ExperimentState
+from .modeling import (
     decode_streams,
     model_decoder,
     model_scores,
     normalise_features,
-    predict_continuous,
 )
+from .reporting import fmt_metric, get_logger, record_file, save_chart, save_table
 
+log = get_logger(__name__)
+
+
+# =========================================================================== #
+# Validation
+# =========================================================================== #
 def summary_row(experiment: ExperimentState, name, report):
+    """One row of the model comparison table was built from an official evaluation report."""
     ranking = report['ranking_score']
     return {
         'Model': name,
@@ -52,6 +56,7 @@ def evaluate_frozen(
     reference_events=None,
     output_dir=None
 ):
+    """A frozen model was scored, decoded, written, re-validated and (if labelled) evaluated."""
     if output_dir is None:
         output_dir = experiment.REPORT_DIR
     scores = model_scores(experiment, name, feature_map, normalized_map)
@@ -59,6 +64,7 @@ def evaluate_frozen(
     detections = decode_streams(experiment, scores, decoder, duration_map, correction)
     path = output_dir / f'{name}_predictions.csv'
     save_predictions(experiment, path, detections)
+    # The written CSV was read back through the official validator before scoring.
     verified = experiment.validate_predictions(path, duration_map)
     report = experiment.evaluate(
         reference_events,
@@ -71,7 +77,7 @@ def evaluate_frozen(
 
 
 def evaluate_validation(experiment: ExperimentState):
-    """The frozen classical, neural and fusion models were scored on held-out validation recordings."""
+    """The frozen classical, neural and fusion models were scored on the held-out validation recordings."""
     experiment.ALL_MODEL_NAMES = [*experiment.MODEL_NAMES, *experiment.NN_MODEL_NAMES, experiment.FUSION_NAME]
     validation_features = {sid: experiment.X_all[sid] for sid in experiment.VAL_IDS}
     validation_normalized = {sid: experiment.NN_NORMALIZED[sid] for sid in experiment.VAL_IDS}
@@ -85,18 +91,24 @@ def evaluate_validation(experiment: ExperimentState):
             experiment.VAL_DURATIONS,
             experiment.truth
         )
-        print(f"{name:24} F1 = {experiment.VALIDATION_RESULTS[name]['report']['ranking_score']['f1_mean']:.4f}")
+        ranking = experiment.VALIDATION_RESULTS[name]['report']['ranking_score']
+        log.info('%-40s validation F1=%s | false alarms/h=%s | events=%d',
+                 name, fmt_metric(ranking['f1_mean']), fmt_metric(ranking['false_alarms_per_hour'], 2),
+                 len(experiment.VALIDATION_RESULTS[name]['events']))
     experiment.VALIDATION_TABLE = pd.DataFrame([summary_row(
         experiment,
         name,
         experiment.VALIDATION_RESULTS[name]['report']
     ) for name in experiment.ALL_MODEL_NAMES]).set_index('Model')
-    experiment.VALIDATION_TABLE.to_csv(experiment.REPORT_DIR / 'model_validation_comparison.csv')
-    display(experiment.VALIDATION_TABLE.round(4))
+    save_table(experiment, experiment.VALIDATION_TABLE, 'model_validation_comparison.csv', index=True,
+               title='Held-out validation: model comparison', log_contents=True, float_digits=4)
 
 
+# =========================================================================== #
+# Submission files
+# =========================================================================== #
 def save_predictions(experiment: ExperimentState, path: Path, predictions: list[dict]):
-    """Save detected fall events in the ABC2027 submission format."""
+    """Detected fall events were saved in the ABC2027 submission format (without ``t_alarm``)."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fields = ('stream_id', 't_start', 't_end', 'score')
     with path.open('w', encoding='utf-8', newline='') as file:
@@ -112,6 +124,11 @@ def save_predictions(experiment: ExperimentState, path: Path, predictions: list[
 
 
 def export_event_predictions(experiment: ExperimentState, path, events, valid_durations):
+    """Events were sorted, sanity-checked and exported with the official columns (incl. ``t_alarm``).
+
+    A missing alarm time defaulted to the event start. The file was then
+    re-validated with the official ABC2027 validator.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     cleaned = []
     for event in sorted(events, key=lambda e: (e['stream_id'], e['t_start'])):
@@ -141,9 +158,13 @@ def export_event_predictions(experiment: ExperimentState, path, events, valid_du
 
 
 def export_submissions(experiment: ExperimentState):
-    """Validation event submissions were exported using the official required columns."""
+    """Validation event submissions were exported with the official required columns.
+
+    The three best individual models (by validation ranking F1) and the fusion
+    model were frozen as the submission candidates.
+    """
     experiment.SUBMISSION_FIELDS = ('stream_id', 't_start', 't_end', 'score', 't_alarm')
-    experiment.SUBMISSION_DIR = experiment.WORK_ROOT / 'reports' / 'event_submissions'
+    experiment.SUBMISSION_DIR = experiment.OUTPUT_ROOT / 'reports' / 'event_submissions'
     experiment.SUBMISSION_DIR.mkdir(parents=True, exist_ok=True)
     INDIVIDUAL_RANKING = experiment.VALIDATION_TABLE.loc[[*experiment.MODEL_NAMES, *experiment.NN_MODEL_NAMES]].sort_values('Ranking F1', ascending=False)
     experiment.SUBMISSION_MODELS = list(dict.fromkeys([*INDIVIDUAL_RANKING.index[:3], experiment.FUSION_NAME]))
@@ -156,16 +177,20 @@ def export_submissions(experiment: ExperimentState):
             experiment.VALIDATION_RESULTS[name]['events'],
             experiment.VAL_DURATIONS
         )
-    print('Frozen submission model list:', experiment.SUBMISSION_MODELS)
+        record_file(path, 'EXPORT')
+    log.info('Frozen submission model list: %s', ', '.join(experiment.SUBMISSION_MODELS))
 
 
+# =========================================================================== #
+# Test inference
+# =========================================================================== #
 def display_test_results(experiment: ExperimentState):
-    """Display the top three tested models ranked by held-out validation F1."""
+    """The top three tested models, ranked by held-out validation F1, were summarised."""
     if not getattr(experiment, 'TEST_RESULTS', None):
-        print('  [SKIPPED] No test predictions are available.')
+        log.info('[SKIPPED] No test predictions are available.')
         return
 
-    # Select only models for which test inference has completed successfully.
+    # Only models whose test inference completed successfully were considered.
     tested_models = list(experiment.TEST_RESULTS)
     top_three = experiment.VALIDATION_TABLE.loc[tested_models].sort_values(
         ['Ranking F1', 'False alarms/h', 'Median start error (s)'],
@@ -188,27 +213,20 @@ def display_test_results(experiment: ExperimentState):
         rows.append(row)
 
     experiment.TEST_TOP3_TABLE = pd.DataFrame(rows).set_index('Rank')
-    save_table(experiment, experiment.TEST_TOP3_TABLE, 'test_top3_summary.csv', index=True)
-
-    print('\n' + '=' * 76)
-    print('  TEST PREDICTIONS | TOP 3 MODELS BY VALIDATION F1')
-    print('=' * 76)
-    with pd.option_context(
-        'display.max_columns', None,
-        'display.width', 180,
-        'display.float_format', '{:.4f}'.format,
-    ):
-        display(experiment.TEST_TOP3_TABLE)
-
-    print('  Test predictions validated using the official submission validator (no test labels used).')
-    print('  Models were ranked using validation F1, not test prediction counts.')
+    save_table(experiment, experiment.TEST_TOP3_TABLE, 'test_top3_summary.csv', index=True,
+               title='Test predictions | top 3 models by validation F1', log_contents=True, float_digits=4)
+    log.info('Test predictions were validated with the official submission validator (no test labels used).')
+    log.info('Models were ranked by validation F1, not by test prediction counts.')
 
 
 def run_test_inference(experiment: ExperimentState):
-    """The frozen models were applied to test recordings when the test split was available."""
+    """The frozen submission models were applied to the test recordings when the test split was available.
+
+    The model with the best validation ranking F1 produced ``submission.csv``.
+    """
     experiment.TEST_RESULTS, TEST_EXPORTS, TEST_DURATIONS = ({}, {}, {})
     if not experiment.test_paths:
-        print('No held-out test recordings detected. Validation exports are available.')
+        log.warning('No held-out test recordings detected. Validation exports are available.')
     else:
         TEST_FEATURES = {}
         experiment.TEST_FEATURES = TEST_FEATURES
@@ -225,8 +243,8 @@ def run_test_inference(experiment: ExperimentState):
                 force=experiment.FORCE_RECOMPUTE
             )
         test_normalized = {sid: normalise_features(experiment, features) for sid, features in TEST_FEATURES.items()}
-        # Test labels are withheld. Never search for them or calculate test F1.
-        # The official ABC utility validates prediction CSVs using stream durations.
+        # Test labels were withheld: they were never searched for and no test F1 was computed.
+        # The official ABC utility validated the prediction CSVs using stream durations only.
         for name in experiment.SUBMISSION_MODELS:
             experiment.TEST_RESULTS[name] = evaluate_frozen(
                 experiment,
@@ -243,37 +261,40 @@ def run_test_inference(experiment: ExperimentState):
                 experiment.TEST_RESULTS[name]['events'],
                 TEST_DURATIONS
             )
-            print(name, '| Held-out events:', len(experiment.TEST_RESULTS[name]['events']))
-        # Select the best model based solely on official validation ranking F1.
+            log.info('%-40s held-out test events: %d', name, len(experiment.TEST_RESULTS[name]['events']))
+        # The final model was selected solely on the official validation ranking F1.
         ranked_test_models = experiment.VALIDATION_TABLE.loc[list(TEST_EXPORTS)].sort_values(
             ['Ranking F1', 'Median start error (s)', 'False alarms/h'],
             ascending=[False, True, True],
             na_position='last',
         )
         best_model = ranked_test_models.index[0]
-        final_path = experiment.WORK_ROOT / 'submission.csv'
+        final_path = experiment.OUTPUT_ROOT / 'submission.csv'
         export_event_predictions(
             experiment,
             final_path,
             experiment.TEST_RESULTS[best_model]['events'],
             TEST_DURATIONS,
         )
-        # Re-read through the unchanged official ABC2027 validator.
+        # The submission was re-read through the unchanged official ABC2027 validator.
         checked = experiment.validate_predictions(final_path, TEST_DURATIONS)
         expected_streams = {f'test_{index:02d}' for index in range(5)}
         if set(TEST_DURATIONS) != expected_streams:
             raise ValueError(
                 f'Submission requires all 5 test streams. Found: {sorted(TEST_DURATIONS)}'
             )
-        print(f'  [SUBMISSION] {final_path} | model={best_model} | events={len(checked)} | official validator=PASS')
+        log.info('[SUBMISSION] %s | model=%s | events=%d | official validator=PASS',
+                 final_path, best_model, len(checked))
     submission_manifest = pd.DataFrame([{
         'Model': name,
         'Validation CSV': str(experiment.VALIDATION_EXPORTS[name]),
         'Test CSV': str(TEST_EXPORTS[name]) if name in TEST_EXPORTS else 'Not available'
     } for name in experiment.SUBMISSION_MODELS])
-    submission_manifest.to_csv(experiment.SUBMISSION_DIR / 'submission_manifest.csv', index=False)
-    print(f"  [TABLE] submission_manifest.csv | folder: {experiment.SUBMISSION_DIR.name}")
+    manifest_path = experiment.SUBMISSION_DIR / 'submission_manifest.csv'
+    submission_manifest.to_csv(manifest_path, index=False)
+    record_file(manifest_path, 'TABLE')
     if experiment.TEST_RESULTS:
+        # Probability traces of the first test stream were plotted for every submission model.
         visible_stream = next(iter(TEST_DURATIONS))
         fig, axes = plt.subplots(
             len(experiment.SUBMISSION_MODELS),
@@ -290,16 +311,13 @@ def run_test_inference(experiment: ExperimentState):
                     axis.hlines(0.98, event['t_start'], event['t_end'], linewidth=2)
             axis.set(title=name, ylabel='P(fall)', ylim=(-0.05, 1.08))
         axes[-1].set_xlabel('Test recording time (s)')
-        fig.savefig(experiment.REPORT_DIR / 'test_event_timeline.png', dpi=180, bbox_inches='tight')
-        # chart_file = experiment.REPORT_DIR / 'test_event_timeline.png'
-        # print(f'  [CHART] {chart_file.name} | folder: {chart_file.parent.name}')
-        plt.close(fig)
+        save_chart(experiment, fig, 'test_event_timeline.png', directory=experiment.REPORT_DIR)
 
 
 def plot_test_event_previews(experiment: ExperimentState, model_name, selection='first'):
-    """Render five-panel views of predicted falls from every available test stream."""
+    """Five-panel views (3 CIR maps, residual energy, probability) of predicted test falls were rendered."""
     if model_name is None:
-        print('Test event plots are unavailable without held-out test recordings.')
+        log.info('Test event plots are unavailable without held-out test recordings.')
         return
     if selection not in {'first', 'last'}:
         raise ValueError("selection must be 'first' or 'last'")
@@ -310,8 +328,9 @@ def plot_test_event_previews(experiment: ExperimentState, model_name, selection=
         stream_events = sorted((event for event in predicted_events if event['stream_id'] == stream_id), key=lambda event: float(event['t_start']))
         stream_events = stream_events[:experiment.PREVIEW_MAX_EVENTS] if selection == 'first' else stream_events[-experiment.PREVIEW_MAX_EVENTS:]
         if not stream_events:
-            print(f'{stream_id}: No predicted falls for {model_name}.')
+            log.info('%s: no predicted falls for %s.', stream_id, model_name)
             continue
+        log.info('%s | %s %d predicted fall(s) of %s', stream_id, selection, len(stream_events), model_name)
         probabilities = np.asarray(predicted_probabilities[stream_id], dtype=float).reshape(-1)
         smoothed = uniform_filter1d(probabilities, size=preview_decoder.smooth_bins, mode='nearest')
         probability_times = (np.arange(len(probabilities)) + 0.5) * experiment.BIN_S
@@ -326,7 +345,7 @@ def plot_test_event_previews(experiment: ExperimentState, model_name, selection=
                 frame_start = int(np.searchsorted(timestamps, view_start))
                 frame_end = int(np.searchsorted(timestamps, view_end, side='right'))
                 if frame_end - frame_start < 2:
-                    print(f'{stream_id}: Insufficient frames around {start:.3f}s')
+                    log.warning('%s: insufficient frames around %.3fs', stream_id, start)
                     continue
                 radar_times = timestamps[frame_start:frame_end]
                 radar_data = np.asarray(cir[:, frame_start:frame_end, :])
@@ -379,15 +398,51 @@ def plot_test_event_previews(experiment: ExperimentState, model_name, selection=
                     axis.axvline(end, color='red', linestyle='--', linewidth=1.3)
                     axis.set_xlim(view_start, view_end)
                 fig.suptitle(f"{stream_id} | {selection.title()} fall {event_index} | Start: {start:.2f}s | End: {end:.2f}s | Score: {float(event['score']):.4f}", fontsize=14)
-                output_path = experiment.PREVIEW_DIR / f'{stream_id}_{model_name}_{selection}_fall_{event_index:02d}_radar_energy_probability.png'
-                fig.savefig(output_path, dpi=150, bbox_inches='tight')
-                # chart_file = output_path
-                # print(f'  [CHART] {chart_file.name} | folder: {chart_file.parent.name}')
-                plt.close(fig)
+                save_chart(
+                    experiment, fig,
+                    f'{stream_id}_{model_name}_{selection}_fall_{event_index:02d}_radar_energy_probability.png',
+                    directory=experiment.PREVIEW_DIR, dpi=150,
+                )
 
 
+def plot_test_predictions(experiment: ExperimentState):
+    """Detected events were visualised around the first and last predictions of every test recording."""
+    # The folder itself was created by save_chart when figures were written to disk.
+    experiment.PREVIEW_DIR = experiment.OUTPUT_ROOT / 'reports' / 'test_prediction_visualisations'
+    experiment.TEST_PATHS = {f"test_{int(path.stem.split('_')[-1]):02d}": path for path in experiment.test_paths}
+    # Select only individual models with available test predictions.
+    AVAILABLE_MODELS = [
+        name for name in experiment.TEST_RESULTS
+        if name != experiment.FUSION_NAME
+        and name in experiment.VALIDATION_TABLE.index
+    ]
+
+    if not AVAILABLE_MODELS:
+        log.warning("No individual model available for test visualisation.")
+        return
+
+    # Rank models using held-out validation results.
+    RANKED_MODELS = experiment.VALIDATION_TABLE.loc[
+        AVAILABLE_MODELS
+    ].sort_values(
+        ['Ranking F1', 'Median start error (s)', 'False alarms/h'],
+        ascending=[False, True, True],
+        na_position='last'
+    )
+
+    PREVIEW_MODEL = RANKED_MODELS.index[0]
+
+    experiment.PREVIEW_MAX_EVENTS = 4
+    experiment.PREVIEW_MARGIN = 6.0
+    plot_test_event_previews(experiment, PREVIEW_MODEL, selection='first')
+    plot_test_event_previews(experiment, PREVIEW_MODEL, selection='last')
+
+
+# =========================================================================== #
+# Training / validation figures
+# =========================================================================== #
 def plot_neural_learning_curves(experiment: ExperimentState):
-    """Plot available training and calibration metrics without assuming AP or F1."""
+    """Training loss and held-out calibration metrics were plotted per epoch for every neural model."""
     fig, axes = plt.subplots(1, 3, figsize=(18, 4), constrained_layout=True)
     for name, curve in experiment.NN_LEARNING_CURVES.items():
         if curve is None or curve.empty:
@@ -409,12 +464,11 @@ def plot_neural_learning_curves(experiment: ExperimentState):
             ax.legend(ncol=2, fontsize=7)
         else:
             ax.text(0.5, 0.5, 'Not recorded', ha='center', va='center', transform=ax.transAxes)
-    fig.savefig(experiment.REPORT_DIR / 'neural_learning_curves.png', dpi=180, bbox_inches='tight')
-    plt.close(fig)
+    save_chart(experiment, fig, 'neural_learning_curves.png', directory=experiment.REPORT_DIR)
 
 
 def plot_validation_results(experiment: ExperimentState):
-    """Validation F1, false alarms and temporal-overlap plots were generated."""
+    """Validation F1, false-alarm and temporal-IoU charts were generated."""
     fig, axes = plt.subplots(1, 2, figsize=(15, 5), constrained_layout=True)
     experiment.VALIDATION_TABLE['Ranking F1'].plot.bar(ax=axes[0])
     experiment.VALIDATION_TABLE['False alarms/h'].plot.bar(ax=axes[1])
@@ -424,7 +478,6 @@ def plot_validation_results(experiment: ExperimentState):
         axis.tick_params(axis='x', rotation=60)
         axis.grid(axis='y', alpha=0.2)
     save_chart(experiment, fig, 'validation_model_comparison.png')
-    plt.close(fig)
     fig, ax = plt.subplots(figsize=(10, 5), constrained_layout=True)
     heatmap = experiment.VALIDATION_TABLE[['F1 0.1', 'F1 0.3', 'F1 0.5', 'F1 0.7']].to_numpy(float)
     image = ax.imshow(heatmap, aspect='auto', vmin=0, vmax=1)
@@ -433,11 +486,10 @@ def plot_validation_results(experiment: ExperimentState):
     ax.set(xlabel='Temporal IoU', title='Event detection F1')
     fig.colorbar(image, ax=ax, label='F1')
     save_chart(experiment, fig, 'validation_temporal_iou_heatmap.png')
-    plt.close(fig)
 
 
 def plot_validation_timelines(experiment: ExperimentState):
-    """The validation event timeline was compared with annotated falls."""
+    """Validation probability timelines and decoded events were compared with the annotated falls."""
     TIMELINE_STREAM = experiment.VAL_IDS[0]
     TIMELINE_MODELS = [*experiment.MODEL_NAMES, 'CNN_MultiScale', 'TCN', experiment.FUSION_NAME]
     fig, axes = plt.subplots(
@@ -460,54 +512,28 @@ def plot_validation_timelines(experiment: ExperimentState):
                 axis.hlines(0.98, event['t_start'], event['t_end'], linewidth=2)
         axis.set(ylabel='P(fall)', title=name, ylim=(-0.05, 1.08))
     axes[-1].set_xlabel('Time within validation stream (s)')
-    fig.savefig(experiment.REPORT_DIR / 'validation_event_timeline.png', dpi=180, bbox_inches='tight')
-    # chart_file = experiment.REPORT_DIR / 'validation_event_timeline.png'
-    # print(f'  [CHART] {chart_file.name} | folder: {chart_file.parent.name}')
-    plt.close(fig)
+    save_chart(experiment, fig, 'validation_event_timeline.png', directory=experiment.REPORT_DIR)
 
 
-def plot_test_predictions(experiment: ExperimentState):
-    """Detected events were visualised around the first and last predictions in test recordings."""
-    experiment.PREVIEW_DIR = experiment.WORK_ROOT / 'reports' / 'test_prediction_visualisations'
-    experiment.PREVIEW_DIR.mkdir(parents=True, exist_ok=True)
-    experiment.TEST_PATHS = {f"test_{int(path.stem.split('_')[-1]):02d}": path for path in experiment.test_paths}
-    PREVIEW_MODEL = (
-        experiment.FUSION_NAME
-        if experiment.FUSION_NAME in experiment.TEST_RESULTS
-        else experiment.SUBMISSION_MODELS[0]
-        if experiment.TEST_RESULTS
-        else None
-    )
-    experiment.PREVIEW_MAX_EVENTS = 4
-    experiment.PREVIEW_MARGIN = 6.0
-    plot_test_event_previews(experiment, PREVIEW_MODEL, selection='first')
-    plot_test_event_previews(experiment, PREVIEW_MODEL, selection='last')
-
-
+# =========================================================================== #
+# Stage 6 - inference benchmarking
+# =========================================================================== #
 def sync_device(experiment: ExperimentState):
+    """Pending CUDA work was awaited so that timings were accurate."""
     if experiment.NN_DEVICE.type == 'cuda':
         torch.cuda.synchronize(experiment.NN_DEVICE)
 
 
 def benchmark_predict(experiment: ExperimentState, name):
+    """Feature-to-event prediction (scoring plus decoding) was run once on the benchmark interval."""
     sid = experiment.BENCHMARK_STREAM_ID
     if name in experiment.CLASSICAL_MODELS:
         probabilities = experiment.CLASSICAL_MODELS[name].predict_proba(experiment.benchmark_features)[:, 1]
-    elif name in experiment.NN_TRAINED:
+    elif name in experiment.NN_TRAINED or name == experiment.FUSION_NAME:
+        # Neural and fusion scoring reused the shared model_scores path.
         normalized = normalise_features(experiment, experiment.benchmark_features)
-        probabilities = predict_continuous(experiment, experiment.NN_TRAINED[name], normalized)
-    elif name == experiment.FUSION_NAME:
-        normalized = normalise_features(experiment, experiment.benchmark_features)
-        member_predictions = {member: {sid: predict_continuous(
-            experiment,
-            experiment.NN_TRAINED[member],
-            normalized
-        )} for member in experiment.FUSION_MEMBERS}
-        probabilities = blend_probabilities(
-            experiment,
-            member_predictions,
-            experiment.FUSION_WEIGHTS
-        )[sid]
+        probabilities = model_scores(experiment, name, {sid: experiment.benchmark_features},
+                                     {sid: normalized})[sid]
     else:
         raise KeyError(name)
     selected_decoder, correction = model_decoder(experiment, name)
@@ -521,7 +547,11 @@ def benchmark_predict(experiment: ExperimentState, name):
 
 
 def benchmark_model_inference(experiment: ExperimentState):
-    """The ten final models were benchmarked on an identical interval using their frozen decoders."""
+    """All final models were benchmarked on an identical validation interval with their frozen decoders.
+
+    Timings covered feature-to-event prediction and decoding (1 warm-up,
+    3 timed repeats, at most 1,500 bins) and excluded feature extraction and disk I/O.
+    """
     experiment.BENCHMARK_STREAM_ID = experiment.VAL_IDS[0]
     BENCHMARK_MAX_BINS = 1500
     BENCHMARK_REPEATS = 3
@@ -529,6 +559,9 @@ def benchmark_model_inference(experiment: ExperimentState):
     experiment.benchmark_features = experiment.X_all[experiment.BENCHMARK_STREAM_ID][:BENCHMARK_MAX_BINS]
     benchmark_duration = len(experiment.benchmark_features) * experiment.BIN_S
     experiment.benchmark_ids = {experiment.BENCHMARK_STREAM_ID: benchmark_duration}
+    log.info('Benchmark interval: %s | %d bins | %.1f s | device: %s',
+             experiment.BENCHMARK_STREAM_ID, len(experiment.benchmark_features), benchmark_duration,
+             experiment.NN_DEVICE)
     BENCHMARK_ROWS = []
     for name in experiment.ALL_MODEL_NAMES:
         for _ in range(BENCHMARK_WARMUPS):
@@ -559,7 +592,10 @@ def benchmark_model_inference(experiment: ExperimentState):
             'Detected events': len(predictions)
         })
     INFERENCE_TABLE = pd.DataFrame(BENCHMARK_ROWS).set_index('Model')
-    INFERENCE_TABLE.to_csv(experiment.REPORT_DIR / 'model_inference_times.csv')
+    experiment.INFERENCE_TABLE = INFERENCE_TABLE
+    save_table(experiment, INFERENCE_TABLE, 'model_inference_times.csv', index=True,
+               title='Model inference times (feature-to-event)', log_contents=True, float_digits=4)
+    configuration_path = experiment.REPORT_DIR / 'model_benchmark_configuration.csv'
     pd.DataFrame([{
         'Benchmark stream': experiment.BENCHMARK_STREAM_ID,
         'Max bins': BENCHMARK_MAX_BINS,
@@ -570,10 +606,9 @@ def benchmark_model_inference(experiment: ExperimentState):
         'Repeats': BENCHMARK_REPEATS,
         'Device': str(experiment.NN_DEVICE),
         'Includes': 'feature-to-event prediction and decoder; excludes feature extraction and disk I/O',
-    }]).to_csv(experiment.REPORT_DIR / 'model_benchmark_configuration.csv', index=False)
+    }]).to_csv(configuration_path, index=False)
     INFERENCE_TABLE[['Mean inference (ms)', 'Std (ms)', 'ms/bin', 'Real-time factor']].to_csv(
         experiment.REPORT_DIR / 'model_benchmark_inference_time.csv')
-    display(INFERENCE_TABLE.round(4).to_string())
     fig, ax = plt.subplots(figsize=(12, 5), constrained_layout=True)
     INFERENCE_TABLE['Mean inference (ms)'].plot.bar(
         yerr=INFERENCE_TABLE['Std (ms)'],
@@ -587,18 +622,13 @@ def benchmark_model_inference(experiment: ExperimentState):
     )
     ax.tick_params(axis='x', rotation=60)
     ax.grid(axis='y', alpha=0.2)
-    fig.savefig(experiment.REPORT_DIR / 'model_inference_times.png', dpi=180, bbox_inches='tight')
-    # chart_file = experiment.REPORT_DIR / 'model_inference_times.png'
-    # print(f'  [CHART] {chart_file.name} | folder: {chart_file.parent.name}')
-    plt.close(fig)
-
-
+    save_chart(experiment, fig, 'model_inference_times.png', directory=experiment.REPORT_DIR)
 
 
 def benchmark_test_inference(experiment: ExperimentState):
-    """Repeat full prediction+decoding on each held-out test stream, excluding I/O."""
+    """Full prediction and decoding were repeated on each test stream (excluding I/O) and averaged."""
     if not getattr(experiment, 'TEST_FEATURES', None):
-        print('No test recordings: test inference timing not available.')
+        log.info('No test recordings: test inference timing not available.')
         return
     rows = []
     old_sid = getattr(experiment, 'BENCHMARK_STREAM_ID', None)
@@ -607,6 +637,8 @@ def benchmark_test_inference(experiment: ExperimentState):
     repeats = int(experiment.settings.get('test_inference_repeats', 3))
     if repeats < 1:
         raise ValueError('test_inference_repeats must be positive')
+    log.info('Timing %d submission model(s) on %d test stream(s), %d repeat(s) each',
+             len(experiment.SUBMISSION_MODELS), len(experiment.TEST_FEATURES), repeats)
     try:
         for name in experiment.SUBMISSION_MODELS:
             for sid, features in experiment.TEST_FEATURES.items():
@@ -626,6 +658,7 @@ def benchmark_test_inference(experiment: ExperimentState):
                                  'Duration (s)': len(features) * experiment.BIN_S,
                                  'Inference (ms)': elapsed})
     finally:
+        # The validation benchmark settings were restored.
         experiment.BENCHMARK_STREAM_ID = old_sid
         experiment.benchmark_features = old_features
         experiment.benchmark_ids = old_ids
@@ -643,5 +676,6 @@ def benchmark_test_inference(experiment: ExperimentState):
            'Total test duration (s)': ('Duration (s)', 'sum')})
     summary['Weighted average ms/bin'] = raw.groupby('Model').apply(
         lambda x: x['Inference (ms)'].sum() / x['Bins'].sum(), include_groups=False)
-    summary.to_csv(experiment.REPORT_DIR / 'test_average_inference_times.csv')
-    print(summary.round(4).to_string())
+    experiment.TEST_INFERENCE_SUMMARY = summary
+    save_table(experiment, summary, 'test_average_inference_times.csv', index=True,
+               title='Average inference time per test stream', log_contents=True, float_digits=4)
