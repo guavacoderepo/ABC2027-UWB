@@ -442,21 +442,19 @@ def plot_test_predictions(experiment: ExperimentState):
 # Training / validation figures
 # =========================================================================== #
 def plot_neural_learning_curves(experiment: ExperimentState):
-    """Training loss and held-out calibration metrics were plotted per epoch for every neural model."""
-    fig, axes = plt.subplots(1, 3, figsize=(18, 4), constrained_layout=True)
+    """Training loss and held-out calibration AP were plotted per epoch for every neural model."""
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4), constrained_layout=True)
     for name, curve in experiment.NN_LEARNING_CURVES.items():
         if curve is None or curve.empty:
             continue
         if 'train_bce' in curve:
             axes[0].plot(curve['epoch'], curve['train_bce'], label=name)
-        if 'calibration_F1' in curve:
-            axes[1].plot(curve['epoch'], curve['calibration_F1'], label=name)
         if 'calibration_AP' in curve:
-            axes[2].plot(curve['epoch'], curve['calibration_AP'], label=name)
+            axes[1].plot(curve['epoch'], curve['calibration_AP'], label=name)
     for ax, title, ylabel in zip(
         axes,
-        ('Training loss', 'Held-out calibration F1', 'Held-out calibration AP'),
-        ('Binary cross-entropy', 'F1-score', 'Average precision'),
+        ('Training loss', 'Held-out calibration AP'),
+        ('Binary cross-entropy', 'Average precision'),
     ):
         ax.set(title=title, xlabel='Epoch', ylabel=ylabel)
         ax.grid(alpha=0.2)

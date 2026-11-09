@@ -15,10 +15,10 @@ python -m pip install -r requirements.txt
 python3 main.py
 
 # Option B – notebook: figures and tables are displayed on the page
-jupyter notebook ABC2027_UWB_pipeline.ipynb      # run all cells from the project root
+jupyter notebook ABC2027 UWB pipeline.ipynb      # run all cells from the project root
 ```
 
-Both entry points run the same seven stages with the same `config.yaml` and seed (2027).
+Both entry points use `config.yaml` and seed 2027. The notebook calls the stages directly, while `falltrack.pipeline.run_all()` runs them in the order listed below.
 
 ### Expected data layout
 
@@ -44,14 +44,14 @@ ABC2027-UWB/
 ├── config.yaml                    # Run settings (epochs, sampling, tuning search space, 0.1 s experiment …)
 ├── requirements.txt / pyproject.toml
 ├── falltrack/                     # Project code
-│   ├── pipeline.py                # Six-stage orchestration, step timing and logging
+│   ├── pipeline.py                # Seven-stage orchestration, step timing and logging
 │   ├── experiment_state.py        # Typed container for every stage input/output
 │   ├── reporting.py               # Logging + inline (notebook) / file (script) presentation
 │   ├── data_processing.py         # Recording discovery, preprocessing, 56 features, diagnostics
 │   ├── modeling.py                # Classical & neural models, decoder calibration, fusion
 │   ├── hyperparameter_tuning.py   # Classical estimator definitions and search grids
 │   ├── model_tuning.py            # Top-four shortlist and grouped 3-fold GridSearchCV
-│   ├── fine_bin_experiment.py     # Stage 7: top-two models at 0.1 s bins (report only)
+│   ├── fine_bin_experiment.py     # Stage 5: top-two models at 0.1 s bins (report only)
 │   └── evaluation.py              # Validation, submission export, plots, benchmarking
 ├── src/abc2027/                   # Official challenge utilities (unchanged)
 ├── configs/                       # Official challenge-kit configs (reference only, unused)
@@ -134,22 +134,22 @@ A tuned model replaces its baseline only if its mean CV F1 improves by at least 
 
 All frozen models are then evaluated on the validation streams with the official evaluator (primary temporal IoU θ = 0.3; F1 is also reported at θ = 0.1/0.5/0.7).
 
-### Stage 5 — submission
-Validation predictions are exported for the three best individual models and the fusion model. When test streams are present, the same frozen models predict them, every CSV passes the official validator, and `submission.csv` is written by the model with the best validation ranking F1. Test labels are never used.
+### Stage 5 — extra experiment: 0.1 s feature bins
+This experiment evaluates whether finer temporal bins improve detection and localisation. The two best individual models of the main run (by validation ranking F1, fusion excluded) are retrained from scratch with **0.1 s bins** (5 frames) and compared with their 0.2 s versions on the same validation streams.
 
-### Stage 6 — inference benchmarking
-Feature-to-event prediction plus decoding is timed for every model on the first 1,500 bins of `val_00` (1 warm-up, 3 repeats), and for the submission models on every test stream. Feature extraction and disk I/O are not included in the timings.
-
-### Stage 7 — extra experiment: 0.1 s feature bins
-The final stage asks whether a finer time resolution helps. The two best individual models of the main run (by validation ranking F1, fusion excluded) are retrained from scratch with **0.1 s bins** (5 frames) and compared with their 0.2 s versions on the same validation streams.
-
-Only the resolution changes:
+The comparison keeps the feature definitions and training protocol consistent while adapting the bin width and window lengths:
 - **Features:** the same 56 features, whose smoothing windows are defined in seconds (0.6 / 1.8 / 4.2 s), so the time spans stay the same. They are cached separately (`*_100ms.npz`).
 - **Neural context:** 61 bins × 0.1 s = 6.1 s, the nearest odd window to the main run's 31 × 0.2 s = 6.2 s.
 - **Decoder grid:** the same thresholds, minimum durations and merge gaps (in seconds). Smoothing uses 1/5/9/13 bins (0.1–1.3 s), close to the 1/3/5/7 bins (0.2–1.4 s) of the main run.
 - **Training protocol unchanged:** seeds, calibration streams (`train_02/06/10`), source-overlap purging, OOF calibration, AP early stopping, and any settings accepted during model tuning are carried over.
 
-The experiment is **report-only**: it runs on a copy of the experiment state after Stage 6, so `submission.csv` and all Stage 1–6 results are unchanged. Its output is the table `fine_bin_comparison.csv` and the chart `fine_bin_comparison.png` (validation F1, false alarms per hour and onset error for both resolutions). The models and decoder records go to `models/fine_bin_100ms/` and `reports/fine_bin_100ms/`.
+This **report-only** experiment runs after validation (Stage 4) and before test prediction and submission export (Stage 6). It runs on a copy of the experiment state, preserving the 0.2 s models and validation results used to select the submission model. Its output is the table `fine_bin_comparison.csv` and the chart `fine_bin_comparison.png` (validation F1, false alarms per hour and onset error for both resolutions). The models and decoder records go to `models/fine_bin_100ms/` and `reports/fine_bin_100ms/`.
+
+### Stage 6 — submission exports and test predictions
+Validation predictions are exported for the three best individual models and the fusion model. When test streams are present, the same frozen models predict them, every CSV passes the official validator, and `submission.csv` is written by the model with the best validation ranking F1. Test labels are never used.
+
+### Stage 7 — inference benchmarking
+Feature-to-event prediction and decoding are timed for every model on the first 1,500 bins of `val_00` (one warm-up and three timed repeats). When test recordings are available, the submission models are also timed on every test stream, with three repeats per stream by default (`test_inference_repeats`). Both benchmarks exclude feature extraction and disk I/O.
 
 ---
 
@@ -167,7 +167,7 @@ The experiment is **report-only**: it runs on a copy of the experiment state aft
 | `gridsearch_replace_bilstm` | false | Keeps the original BiLSTM |
 | `test_inference_repeats` | 3 | Timed repeats per test stream |
 | `require_test_split` / `force_recompute` | false / false | Strict test check, cache refresh |
-| `fine_bin_experiment` / `fine_bin_seconds` / `fine_bin_top_models` | true / 0.1 / 2 | Stage-7 bin-resolution experiment |
+| `fine_bin_experiment` / `fine_bin_seconds` / `fine_bin_top_models` | true / 0.1 / 2 | Stage-5 bin-resolution experiment |
 
 ---
 
@@ -182,4 +182,4 @@ The experiment is **report-only**: it runs on a copy of the experiment state aft
 
 - All settings, grids and thresholds are kept exactly as they were in the original research code; this restructuring only reorganised modules and changed logging, comments and output locations.
 - Seeds are fixed, but bit-exact neural results across machines and CUDA versions are not guaranteed by PyTorch.
-- A full run trains seven neural networks plus the model-tuning search and the Stage-7 retraining, and is CPU-heavy. The timing summary at the end of each run gives the total execution time.
+- A full run trains seven neural networks plus the model-tuning search and the Stage-5 retraining, and is CPU-heavy. The timing summary at the end of each run gives the total execution time.

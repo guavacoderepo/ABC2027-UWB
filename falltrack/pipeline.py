@@ -229,9 +229,18 @@ def stage_4(experiment: ExperimentState) -> None:
     stage_4b_validation(experiment)
 
 
+
+
 def stage_5(experiment: ExperimentState) -> None:
-    """Stage 5: submission files were exported and the test recordings were predicted."""
-    print_stage("Stage 5 | Held-out testing and submission predictions")
+    """Stage 5: the top two individual models were re-run with 0.1 s feature bins."""
+    print_stage("Stage 5 | 0.1-second bin experiment (top two models)")
+    run_step("Retrain, recalibrate and validate the top two models at 0.1 s", run_fine_bin_experiment, experiment)
+
+
+
+def stage_6(experiment: ExperimentState) -> None:
+    """Stage 6: submission files were exported and the test recordings were predicted."""
+    print_stage("Stage 6 | Held-out testing and submission predictions")
 
     run_step("Validation and submission prediction exports", export_submissions, experiment)
     run_step("Inference on available test recordings", run_test_inference, experiment)
@@ -243,9 +252,9 @@ def stage_5(experiment: ExperimentState) -> None:
         log.info("[SKIPPED] Test-event visualisations: no test recordings available.")
 
 
-def stage_6(experiment: ExperimentState) -> None:
-    """Stage 6: inference time was benchmarked for every final model."""
-    print_stage("Stage 6 | Inference-time benchmarking")
+def stage_7(experiment: ExperimentState) -> None:
+    """Stage 7: inference time was benchmarked for every final model."""
+    print_stage("Stage 7 | Inference-time benchmarking")
 
     experiment.ALL_MODEL_NAMES = [
         *experiment.MODEL_NAMES,
@@ -254,12 +263,6 @@ def stage_6(experiment: ExperimentState) -> None:
     ]
     run_step("Model inference-time table and bar chart", benchmark_model_inference, experiment)
     run_step("Average inference on all test streams", benchmark_test_inference, experiment)
-
-
-def stage_7(experiment: ExperimentState) -> None:
-    """Stage 7: the top two individual models were re-run with 0.1 s feature bins."""
-    print_stage("Stage 7 | 0.1-second bin experiment (top two models)")
-    run_step("Retrain, recalibrate and validate the top two models at 0.1 s", run_fine_bin_experiment, experiment)
 
 
 STAGES = (stage_1, stage_2, stage_3, stage_4, stage_5, stage_6, stage_7)
