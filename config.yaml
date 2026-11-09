@@ -9,10 +9,11 @@ neural_samples_per_epoch: 12000
 neural_calibration_samples: 10000
 neural_batch_size: 256
 
-# Original holdout and OOF Gradient Boosting decoder variants are both evaluated.
+# Evaluate both the holdout and out-of-fold Gradient Boosting decoder variants.
 compare_gradient_boosting_holdout: true
 
-# Model tuning (pipeline Stage 4): top-four models with three source-aware, recording-grouped OOF folds.
+# Stage 4: tune the four shortlisted models using three source-aware,
+# recording-grouped out-of-fold splits.
 gridsearch_enabled: true
 gridsearch_max_bins_per_stream: 160
 gridsearch_neural_epochs: 12
@@ -21,15 +22,15 @@ gridsearch_neural_learning_rates: [0.0003, 0.001]
 gridsearch_neural_weight_decays: [0.0001]
 gridsearch_neural_depth_variants: [0, 1, 2]
 gridsearch_min_f1_gain: 0.02
-# Preserve originally trained BiLSTM unless explicitly testing replacement.
+# Preserve the original BiLSTM checkpoint unless replacement is enabled.
 gridsearch_replace_bilstm: false
 gridsearch_jobs: 1
 
-# Test split is never used for hyperparameter selection.
+# Stage 7: number of timed repeats per test stream.
 test_inference_repeats: 3
 
-# Stage 7: extra experiment, run after everything else. The two best individual
-# models (validation F1) are retrained at a finer feature bin and compared.
+# Stage 5: retrain the two highest-ranked individual models at 0.1 s
+# and compare them with their 0.2 s counterparts on the validation streams.
 fine_bin_experiment: true
 fine_bin_seconds: 0.1
 fine_bin_top_models: 2

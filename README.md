@@ -15,7 +15,7 @@ python -m pip install -r requirements.txt
 python3 main.py
 
 # Option B – notebook: figures and tables are displayed on the page
-jupyter notebook ABC2027 UWB pipeline.ipynb      # run all cells from the project root
+jupyter notebook "ABC2027 UWB pipeline.ipynb"      # run all cells from the project root
 ```
 
 Both entry points use `config.yaml` and seed 2027. The notebook calls the stages directly, while `falltrack.pipeline.run_all()` runs them in the order listed below.
