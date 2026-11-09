@@ -5,7 +5,7 @@ Two output modes were supported:
 * **Script mode** (``python main.py``): figures and summary tables were written
   to ``results/py`` and every message was logged to the console and to a
   timestamped log file under ``results/py/logs``.
-* **Notebook mode** (``ABC2027_UWB_pipeline.ipynb``): figures and summary tables
+* **Notebook mode** (``ABC2027 UWB pipeline.ipynb``): figures and summary tables
   were displayed directly on the notebook page and were not written to disk.
   Only the artefacts that the pipeline itself or the challenge required
   (models, prediction CSVs, decoder-search records, ``submission.csv``) were

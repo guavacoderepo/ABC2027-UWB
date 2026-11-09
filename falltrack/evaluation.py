@@ -1,9 +1,13 @@
-"""Stages 4-6 evaluation: validation scoring, submission exports, plots and inference benchmarking.
+"""Evaluation for Stages 4, 6, and 7.
 
-All models were evaluated *frozen*: the classifiers, decoders and fusion
-weights selected on training recordings were reused unchanged on the held-out
-validation streams and on the unlabelled test streams. Test labels were never
-read; test CSVs were checked only with the official ABC2027 format validator.
+Stage 4 scores and plots results on held-out validation streams.
+Stage 6 generates test predictions, visualises predicted events, and exports
+submission files.
+Stage 7 benchmarks inference on validation and test streams.
+
+The classifiers, decoders, and fusion weights selected on training recordings
+were kept fixed during validation and test inference. Test labels were never
+read. The official ABC2027 validator checked the format of the submission CSVs.
 """
 from __future__ import annotations
 
