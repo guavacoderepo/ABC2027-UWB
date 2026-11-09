@@ -21,3 +21,6 @@ results/py/*
 results/ipynb/*
 !results/py/.gitkeep
 !results/ipynb/.gitkeep
+
+submission/
+submission.zip
