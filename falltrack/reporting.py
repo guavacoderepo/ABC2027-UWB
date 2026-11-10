@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING
 import matplotlib.pyplot as plt
 import pandas as pd
 
-if TYPE_CHECKING:  # pragma: no cover - imported for type hints only
+if TYPE_CHECKING:
     from .experiment_state import ExperimentState
 
 LOGGER_NAME = "falltrack"

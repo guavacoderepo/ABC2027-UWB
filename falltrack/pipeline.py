@@ -229,8 +229,6 @@ def stage_4(experiment: ExperimentState) -> None:
     stage_4b_validation(experiment)
 
 
-
-
 def stage_5(experiment: ExperimentState) -> None:
     """Stage 5: the top two individual models were re-run with 0.1 s feature bins."""
     print_stage("Stage 5 | 0.1-second bin experiment (top two models)")

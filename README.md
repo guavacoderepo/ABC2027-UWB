@@ -4,6 +4,8 @@ Continuous fall **detection and temporal localisation** from three synchronised 
 
 The pipeline converts each 30-minute recording into 0.2 s feature bins, trains classical and neural detectors, calibrates an event decoder for every model on training data only, fuses the best neural models, validates everything on the held-out validation split and writes the official `submission.csv` for the five test streams.
 
+<!-- **Paper:** [Calibrated Event Decoding for Continuous Multi-Radar UWB Fall Localisation](PAPER_URL) --> 
+
 ---
 
 ## Quick start
@@ -170,16 +172,3 @@ Feature-to-event prediction and decoding are timed for every model on the first 
 | `fine_bin_experiment` / `fine_bin_seconds` / `fine_bin_top_models` | true / 0.1 / 2 | Stage-5 bin-resolution experiment |
 
 ---
-
-## Code conventions
-
-- Docstrings and comments are written in reported (past-tense) style, documenting what each step did.
-- Every step is logged through `falltrack.reporting` as `timestamp | level | module | message`, with the step title, duration and `[COMPLETE]`/`[FAILED]` status, per-epoch training lines and an `[CHART]`, `[TABLE]`, `[MODEL]` or `[CONFIG]` line for every saved file.
-- All stage inputs and outputs are declared fields of `ExperimentState` rather than ad-hoc globals.
-- The official `src/abc2027` package is used unchanged for background removal, ground-truth loading, submission validation and evaluation.
-
-## Reproducibility notes
-
-- All settings, grids and thresholds are kept exactly as they were in the original research code; this restructuring only reorganised modules and changed logging, comments and output locations.
-- Seeds are fixed, but bit-exact neural results across machines and CUDA versions are not guaranteed by PyTorch.
-- A full run trains seven neural networks plus the model-tuning search and the Stage-5 retraining, and is CPU-heavy. The timing summary at the end of each run gives the total execution time.

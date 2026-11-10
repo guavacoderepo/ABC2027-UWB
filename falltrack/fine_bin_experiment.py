@@ -1,4 +1,4 @@
-"""Stage 7: 0.1-second bin experiment with the two best individual models.
+"""Stage 5: 0.1-second bin experiment with the two best individual models.
 
 The two best individual models of the main 0.2 s run (ranked by held-out
 validation F1; the fusion model was excluded) were retrained and recalibrated
@@ -147,7 +147,7 @@ def _train_neural(experiment: ExperimentState, fine: ExperimentState, names: lis
     configure_neural_training(fine)
     # The window was widened so that the networks saw the same ~6 s of context.
     fine.NN_WINDOW_BINS = context_window_bins(experiment, fine.BIN_S)
-    fine.NN_MODEL_NAMES = list(names)          # Only the selected architectures were trained.
+    fine.NN_MODEL_NAMES = list(names)         
     prepare_neural_datasets(fine)
     for name in names:
         overrides = _tuned_overrides(experiment, name)
