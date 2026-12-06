@@ -113,8 +113,6 @@ class IndexSubset(Dataset):
 # =========================================================================== #
 # Neural architectures (input: N x 56 features x 31 bins)
 # =========================================================================== #
-# ``depth_variant=0`` reproduced every original architecture exactly and was
-# checkpoint-compatible; variants 1 and 2 were only used by model tuning.
 
 def refinement_layers(channels, depth_variant):
     """Optional residual 3-tap refinement layers were built (``None`` for depth_variant 0)."""
@@ -1114,7 +1112,7 @@ def select_boundary_correction(
 
 
 DECODER_THRESHOLDS = (0.3, 0.35, 0.4, 0.45, 0.5, 0.55, 0.6, 0.65, 0.7, 0.75, 0.8, 0.85, 0.9)
-DECODER_MINIMUM_DURATIONS = (0.2, 0.4, 0.6, 0.8)
+DECODER_MINIMUM_DURATIONS = (0.2, 0.4, 0.6, 0.8, 1.0, 1.2, 1.4, 1.6, 1.8, 2.0)
 DECODER_MERGE_GAPS = (0.0, 0.2, 0.4, 0.6)
 DECODER_SMOOTHING_WINDOWS = (1, 3, 5, 7)
 
@@ -1130,7 +1128,7 @@ def build_decoder_grid(smoothing_windows=DECODER_SMOOTHING_WINDOWS):
 
 
 def configure_event_decoding(experiment: ExperimentState):
-    """The event-decoder candidate grid (13 x 4 x 4 x 4 = 832 settings) was configured."""
+    """The event-decoder candidate grid (13 x 8 x 4 x 4 = 1664 settings) was configured."""
     experiment.DECODER_CANDIDATES = build_decoder_grid()
     log.info('Decoder candidates: %d (thresholds=%d, min durations=%d, merge gaps=%d, smoothing=%d)',
              len(experiment.DECODER_CANDIDATES), len(DECODER_THRESHOLDS), len(DECODER_MINIMUM_DURATIONS),

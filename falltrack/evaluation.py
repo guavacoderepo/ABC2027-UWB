@@ -681,3 +681,56 @@ def benchmark_test_inference(experiment: ExperimentState):
     experiment.TEST_INFERENCE_SUMMARY = summary
     save_table(experiment, summary, 'test_average_inference_times.csv', index=True,
                title='Average inference time per test stream', log_contents=True, float_digits=4)
+
+
+
+def analyse_onset_errors(experiment: ExperimentState, model_name='BiLSTM', theta=0.3):
+    """Per-event onset and offset errors of matched validation falls were extracted and plotted."""
+    result = experiment.VALIDATION_RESULTS[model_name]
+    # Predictions were re-read through the official validator so matching used the scored format.
+    predictions = experiment.validate_predictions(result['csv'], experiment.VAL_DURATIONS)
+    rows = []
+    for stream_id in sorted(experiment.VAL_DURATIONS):
+        ground = [e for e in experiment.truth if e['stream_id'] == stream_id]
+        preds = [p for p in predictions if p['stream_id'] == stream_id]
+        match = experiment._match_stream(ground, preds, theta)
+        for pred_index, gt_index, iou in match['pairs']:
+            pred = match['predictions'][pred_index]
+            event = match['scored'][gt_index]
+            rows.append({
+                'stream_id': stream_id,
+                'gt_start': event['t_start'], 'gt_end': event['t_end'],
+                'pred_start': pred['t_start'], 'pred_end': pred['t_end'],
+                'onset_error_s': pred['t_start'] - event['t_start'],
+                'offset_error_s': pred['t_end'] - event['t_end'],
+                'tiou': iou,
+            })
+    errors = pd.DataFrame(rows)
+    errors['abs_onset_s'] = errors['onset_error_s'].abs()
+    save_table(experiment, errors.sort_values('abs_onset_s', ascending=False),
+               f'{model_name}_onset_errors.csv', index=False,
+               title=f'{model_name}: per-event boundary errors (tIoU {theta})', float_digits=3)
+
+    abs_on = errors['abs_onset_s']
+    log.info('%s | matched falls: %d | onset |error| mean=%.3f s, median=%.3f s',
+             model_name, len(errors), abs_on.mean(), abs_on.median())
+    for limit in (0.5, 1.0, 1.5):
+        log.info('  onset |error| > %.1f s: %d falls (%.0f%%)', limit,
+                 int((abs_on > limit).sum()), 100 * (abs_on > limit).mean())
+    log.info('  late onsets: %d | early onsets: %d',
+             int((errors['onset_error_s'] > 0).sum()), int((errors['onset_error_s'] < 0).sum()))
+
+    fig, axes = plt.subplots(1, 2, figsize=(11, 4), constrained_layout=True)
+    bins = np.arange(-2.0, 2.01, 0.2) 
+    for axis, column, label in ((axes[0], 'onset_error_s', 'Onset'), (axes[1], 'offset_error_s', 'Offset')):
+        values = errors[column].clip(-2.0, 2.0)
+        axis.hist(values, bins=bins, edgecolor='white')
+        axis.axvline(0, color='black', linewidth=0.8)
+        axis.axvline(errors[column].median(), color='tab:orange', linestyle='--',
+                     label=f"median {errors[column].median():+.2f} s")
+        axis.set(xlabel=f'{label} error, predicted − annotated (s)', ylabel='Matched falls',
+                 title=f'{model_name} {label.lower()} errors (n={len(errors)})')
+        axis.legend()
+        axis.grid(axis='y', alpha=0.2)
+    save_chart(experiment, fig, f'{model_name}_onset_error_histogram.png')
+    experiment.ONSET_ERRORS = errors

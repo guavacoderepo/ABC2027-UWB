@@ -17,6 +17,8 @@ from time import perf_counter
 
 import yaml
 
+from falltrack.feature_ablation import run_feature_ablation
+
 from .data_processing import (
     configure,
     extract_recording_features,
@@ -25,6 +27,7 @@ from .data_processing import (
     visualise_radar_features,
 )
 from .evaluation import (
+    analyse_onset_errors,
     benchmark_model_inference,
     benchmark_test_inference,
     display_test_results,
@@ -221,6 +224,7 @@ def stage_4b_validation(experiment: ExperimentState) -> None:
     run_step("Model-wise validation metrics", evaluate_validation, experiment)
     run_step("Validation comparisons and temporal-IoU charts", plot_validation_results, experiment)
     run_step("Fall probabilities and validation event timelines", plot_validation_timelines, experiment)
+    run_step("BiLSTM onset-error distribution", analyse_onset_errors, experiment)
 
 
 def stage_4(experiment: ExperimentState) -> None:
@@ -229,11 +233,21 @@ def stage_4(experiment: ExperimentState) -> None:
     stage_4b_validation(experiment)
 
 
-def stage_5(experiment: ExperimentState) -> None:
-    """Stage 5: the top two individual models were re-run with 0.1 s feature bins."""
-    print_stage("Stage 5 | 0.1-second bin experiment (top two models)")
+def stage_5a_ablation(experiment: ExperimentState) -> None:
+    """Stage 5a: the best neural model was retrained without each feature group (report-only)."""
+    print_stage("Stage 5 | Additional experiments: feature ablation and 0.1 s bins")
+    run_step("Retrain the best model without each feature group", run_feature_ablation, experiment)
+
+
+def stage_5b_fine_bin(experiment: ExperimentState) -> None:
+    """Stage 5b: the top two individual models were re-run with 0.1 s feature bins."""
     run_step("Retrain, recalibrate and validate the top two models at 0.1 s", run_fine_bin_experiment, experiment)
 
+
+def stage_5(experiment: ExperimentState) -> None:
+    """Stage 5: the feature ablation and the 0.1 s bin experiment were run (both report-only)."""
+    stage_5a_ablation(experiment)
+    stage_5b_fine_bin(experiment)
 
 
 def stage_6(experiment: ExperimentState) -> None:
