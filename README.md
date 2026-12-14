@@ -53,7 +53,8 @@ ABC2027-UWB/
 │   ├── modeling.py                # Classical & neural models, decoder calibration, fusion
 │   ├── hyperparameter_tuning.py   # Classical estimator definitions and search grids
 │   ├── model_tuning.py            # Top-four shortlist and grouped 3-fold GridSearchCV
-│   ├── fine_bin_experiment.py     # Stage 5: top-two models at 0.1 s bins (report only)
+│   ├── feature_ablation.py        # Stage 5a: best model without each feature group (report only)
+│   ├── fine_bin_experiment.py     # Stage 5b: top-two models at 0.1 s bins (report only)
 │   └── evaluation.py              # Validation, submission export, plots, benchmarking
 ├── src/abc2027/                   # Official challenge utilities (unchanged)
 ├── configs/                       # Official challenge-kit configs (reference only, unused)
@@ -104,7 +105,7 @@ Ground truth is loaded with `ignore_flagged=True`, so low-quality and needs-revi
 
 **Labels.** A bin is a fall when its centre lies inside a scored event. Bins within 0.1 s of a scored boundary and bins inside ignored events (± 2 s) are excluded from training.
 
-**Event decoder.** Probabilities are smoothed, thresholded, gap-merged and filtered by duration. Each model selects its own decoder from 832 candidates (13 thresholds 0.30–0.90 × minimum duration {0.2, 0.4, 0.6, 0.8} s × merge gap {0, 0.2, 0.4, 0.6} s × smoothing {1, 3, 5, 7} bins), ranked by the official event F1, then median onset error, then false alarms per hour. A boundary correction (0.75 × median boundary error, clipped to ± 0.4 s, needing at least 8 matched events) is accepted only if F1 rises by ≥ 0.005, or if F1 is unchanged and the median onset error falls by ≥ 0.02 s without extra false alarms.
+**Event decoder.** Probabilities are smoothed, thresholded, gap-merged and filtered by duration. Each model selects its own decoder from 2,080 candidates (13 thresholds 0.30–0.90 × minimum duration {0.2, 0.4, …, 2.0} s × merge gap {0, 0.2, 0.4, 0.6} s × smoothing {1, 3, 5, 7} bins), ranked by the official event F1, then median onset error, then false alarms per hour. A boundary correction (0.75 × median boundary error, clipped to ± 0.4 s, needing at least 8 matched events) is accepted only if F1 rises by ≥ 0.005, or if F1 is unchanged and the median onset error falls by ≥ 0.02 s without extra false alarms.
 
 **Leakage control.** Training streams are synthesised from shared source recordings, so whenever a model is fitted on some training streams and calibrated on others, bins that reuse the held-out streams' source material are purged (± 5 s for the classical OOF folds, ± 10 s for neural training).
 
@@ -134,9 +135,12 @@ All models except `GradientBoostingHoldout` are ranked by bin-level F1 on the ca
 
 A tuned model replaces its baseline only if its mean CV F1 improves by at least 0.02 **and** its pooled OOF F1 does not decrease. The BiLSTM is protected by default (`gridsearch_replace_bilstm: false`), so its tuning is diagnostic only. Accepted models are retrained with the full Stage-3 protocol (a classical model also re-selects its decoder). If any neural model was replaced, all neural decoders are re-calibrated. The fusion is always re-calibrated, and the frozen settings are saved to `models/selected_decoders.json`.
 
-All frozen models are then evaluated on the validation streams with the official evaluator (primary temporal IoU θ = 0.3; F1 is also reported at θ = 0.1/0.5/0.7).
+All frozen models are then evaluated on the validation streams with the official evaluator (primary temporal IoU θ = 0.3; F1 is also reported at θ = 0.1/0.5/0.7). For the best individual model, the per-event onset and offset errors of matched falls are saved (`<model>_onset_errors.csv`) and plotted as histograms (`<model>_onset_error_histogram.png`).
 
-### Stage 5 — extra experiment: 0.1 s feature bins
+### Stage 5a — feature-group ablation
+The best individual neural model (by validation ranking F1, fusion excluded) is retrained six times, each time without one feature group: energy summaries (columns 0–11), temporal averages (12–29), local variability (30–35), local maxima (36–41), temporal derivatives (42–47) and inter-radar statistics (48–55). Removed columns are dropped; normalisation and the network input width are recomputed from the remaining features. Seeds, training settings, any accepted tuning settings, calibration streams and the decoder grid are unchanged, and each decoder is recalibrated before validation. This **report-only** experiment runs on a copy of the experiment state; its outputs are `feature_ablation.csv` and `feature_ablation.png`, with per-group models and records in `models/feature_ablation/` and `reports/feature_ablation/`.
+
+### Stage 5b — extra experiment: 0.1 s feature bins
 This experiment evaluates whether finer temporal bins improve detection and localisation. The two best individual models of the main run (by validation ranking F1, fusion excluded) are retrained from scratch with **0.1 s bins** (5 frames) and compared with their 0.2 s versions on the same validation streams.
 
 The comparison keeps the feature definitions and training protocol consistent while adapting the bin width and window lengths:
@@ -169,6 +173,7 @@ Feature-to-event prediction and decoding are timed for every model on the first 
 | `gridsearch_replace_bilstm` | false | Keeps the original BiLSTM |
 | `test_inference_repeats` | 3 | Timed repeats per test stream |
 | `require_test_split` / `force_recompute` | false / false | Strict test check, cache refresh |
-| `fine_bin_experiment` / `fine_bin_seconds` / `fine_bin_top_models` | true / 0.1 / 2 | Stage-5 bin-resolution experiment |
+| `feature_ablation` / `feature_ablation_model` | true / (empty) | Stage-5a feature ablation; empty model = best by validation |
+| `fine_bin_experiment` / `fine_bin_seconds` / `fine_bin_top_models` | true / 0.1 / 2 | Stage-5b bin-resolution experiment |
 
 ---

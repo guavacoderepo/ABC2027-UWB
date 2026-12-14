@@ -1095,6 +1095,10 @@ def select_boundary_correction(
     if adjusted_f1 < baseline_f1 - 1e-10:
         return BoundaryCorrection()
     if adjusted_f1 >= baseline_f1 + 0.005:
+        log.info('  Boundary correction ACCEPTED by criterion 1 (F1 gain): '
+                 'F1 %.4f -> %.4f (+%.4f) | shift start %.3f s, end %.3f s',
+                 baseline_f1, adjusted_f1, adjusted_f1 - baseline_f1,
+                 proposed.start_s, proposed.end_s)
         return proposed
 
     # With unchanged event F1, a measurable onset-localisation gain was
@@ -1107,6 +1111,11 @@ def select_boundary_correction(
            for v in (old_error, new_error, old_fa, new_fa)):
         return BoundaryCorrection()
     if new_error <= old_error - 0.02 and new_fa <= old_fa + 1e-8:
+        log.info('  Boundary correction ACCEPTED by criterion 2 (onset gain): '
+            'F1 %.4f -> %.4f | onset error %.3f -> %.3f s | FA/h %.2f -> %.2f | '
+            'shift start %.3f s, end %.3f s',
+            baseline_f1, adjusted_f1, old_error, new_error, old_fa, new_fa,
+            proposed.start_s, proposed.end_s)
         return proposed
     return BoundaryCorrection()
 
